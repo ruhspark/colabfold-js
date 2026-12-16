@@ -37,6 +37,9 @@ import { sequentialGroupsFor } from "./pair-track.js";
 import { rowPieces } from "./sequential-groups.js";
 import { deviceTuning } from "../../runtime/device-profile.js";
 import { Af3TemplateEmbedderGpu } from "./template.js";
+import { NucleoRnaTemplateEmbedderGpu } from "./rna-template.js";
+import { NucleoContactMapGpu } from "./contact-map.js";
+import { hasContactMap } from "../../../shared/af3/featurise/constraints.js";
 import { createPairWidthShader, pairWidthDispatch } from "./pair-width.js";
 import { GRID_WIDTH, PAIR_CHANNELS, createAddShader } from "./pair-track.js";
 import { DeferredValidation } from "../../runtime/validation.js";
@@ -195,7 +198,7 @@ export class Af3TrunkGpu {
       new Af3MsaStackGpu(this.device, this.options).run({ tokens, sequences },
         weights.msaBlocks, dialect, { ...options, compileOnly: true }),
     ];
-    if (weights.template !== null && weights.template !== undefined) {
+    if (weights.template !== null && weights.template !== undefined && weights.template.rnaTemplate !== true) {
       tasks.push(new Af3TemplateEmbedderGpu(this.device, {
         ...this.options,
         stagedPrecision: "f32", weightPrecision: "f32", accumulatePrecision: "f32",
@@ -321,11 +324,22 @@ export class Af3TrunkGpu {
       // the CONSTRUCTOR; three `--tune` arms read an identical 5.11e-4 and said
       // only that they had not run. See docs/AF3.md.
       if (weights.template === null || weights.template === undefined) {
-        if (dialect?.noTemplateEmbedder !== true) {
-          throw new Error("weights.template is absent and its dialect does not declare noTemplateEmbedder");
+        if (dialect?.rnaTemplateEmbedder !== true) {
+          throw new Error("weights.template is absent and its dialect does not declare rnaTemplateEmbedder");
         }
         if ((input.templateSlots?.length ?? 0) > 0) {
           throw new Error("this model bundle has no template embedder and cannot accept template slots");
+        }
+      } else if (weights.template.rnaTemplate === true) {
+        if ((input.templateSlots?.length ?? 0) > 0) {
+          await stage("template", () => new NucleoRnaTemplateEmbedderGpu(this.device, {
+            ...this.options,
+            stagedPrecision: "f32", weightPrecision: "f32", accumulatePrecision: "f32",
+            pairMatrixKernels: false,
+          }).run(
+            { pairMask: input.pairMask, targetFeat: input.targetFeat, tokens, slots: input.templateSlots },
+            weights.template, dialect, { ...options, pairBuffer: pair.buffer, validation }));
+          await settleReleasedMemory(this.device);
         }
       } else {
         await stage("template", () => new Af3TemplateEmbedderGpu(this.device, {
@@ -429,6 +443,26 @@ export class Af3TrunkGpu {
       // it is what separates a wrong MSA update from a wrong outer product.
       await readSeam("tap.msa_block_msa_act", embedded.msaAllocation, msaElements);
       await readSeam("tap.z_after_msa", pair, pairElements);
+
+      if (hasContactMap(input)) {
+        if (weights.contactMap === null || weights.contactMap === undefined) {
+          throw new Error("this model bundle has no contact_map_module and cannot accept secondary structure or contact constraints");
+        }
+        await stage("contact-map", () => new NucleoContactMapGpu(this.device, trackOptions).run(
+          {
+            tokens, targetFeat: input.targetFeat,
+            contactMap: input.contactMap, contactMapMask: input.contactMapMask,
+            pairMask: input.pairMask, seqMask: input.seqMask,
+          },
+          weights.contactMap, dialect, {
+            ...options, scratchAllocator, sequentialGroups,
+            pairBuffer: pair.buffer, singleBuffer: embedded.singleAllocation.buffer,
+            validation,
+          }));
+        await readSeam("tap.z_after_contact", pair, pairElements);
+        await readSeam("tap.s_after_contact", embedded.singleAllocation,
+          tokens * weights.embedder.singleChannels);
+      }
 
       // 🔴 THE ONLY STAGE WORTH A PROGRESS BAR. The pairformer is 48 blocks and
       // the bulk of the trunk; the other four stages are each a fraction of it,

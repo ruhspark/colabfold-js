@@ -210,9 +210,41 @@ def _make_synthetic_state_dict() -> dict[str, np.ndarray]:
     sd[f"{ch}.lower_bins"] = np.linspace(3.25, 50.75, 39, dtype=np.float32)
     sd[f"{ch}.upper_bins"] = np.concatenate([sd[f"{ch}.lower_bins"][1:], np.array([1e6], dtype=np.float32)])
 
-    # Non-core PR #2 / optional scopes (explicitly accounted & skipped)
-    add("template_embedder.dummy.weight", (4, 4))
-    add("contact_map_module.dummy.weight", (4, 4))
+    # RnaTemplateEmbedder (130 tensors)
+    rt = "template_embedder"
+    add_ln(f"{rt}.input_s_ln", 384, True)
+    add(f"{rt}.linear_no_bias_s1.weight", (128, 449))
+    add(f"{rt}.linear_no_bias_s2.weight", (128, 449))
+    add(f"{rt}.linear_no_bias_d.weight", (128, 39))
+    add(f"{rt}.linear_no_bias_d_wo_onehot.weight", (128, 1))
+    add(f"{rt}.linear_no_bias_1D_i.weight", (128, 100))
+    add(f"{rt}.linear_no_bias_1D_j.weight", (128, 100))
+    add(f"{rt}.linear_no_bias_2D.weight", (128, 7))
+    add(f"{rt}.linear_no_bias_2D_binned.weight", (128, 56))
+    add(f"{rt}.linear_no_bias_2D_mask.weight", (128, 7))
+    add(f"{rt}.linear_no_bias_contact.weight", (128, 1))
+    add(f"{rt}.linear_no_bias_contact_mask.weight", (128, 1))
+    for i in range(2):
+        add_pf_block(f"{rt}.pairformer_stack.blocks.{i}")
+    add_ln(f"{rt}.layernorm_z", 128, True)
+    add(f"{rt}.final_linear_no_bias.weight", (128, 128))
+
+    # ContactMapModule (242 tensors)
+    cm = "contact_map_module"
+    add(f"{cm}.lin_contact.weight", (128, 5))
+    add_ln(f"{cm}.ln_z_in", 128, True)
+    add(f"{cm}.lin_z_in.weight", (128, 128))
+    add(f"{cm}.lin_s1.weight", (128, 449))
+    add(f"{cm}.lin_s2.weight", (128, 449))
+    add_ln(f"{cm}.ln_s", 384, True)
+    for i in range(4):
+        add_pf_block(f"{cm}.pairformer_stack.blocks.{i}")
+    add_ln(f"{cm}.ln_z_out", 128, True)
+    add(f"{cm}.final_z.weight", (128, 128))
+    add_ln(f"{cm}.ln_s_out", 384, True)
+    add(f"{cm}.final_s.weight", (384, 384))
+
+    # Optional auxiliary head (explicitly accounted & skipped)
     add("chemical_mapping_head.dummy.weight", (4, 4))
     return sd
 
@@ -224,11 +256,20 @@ class ConvertNucleoBlobTests(unittest.TestCase):
             sd, nucleo_config={"flags": {"model.template_embedder.empty_returns_zero": True}}
         )
         self.assertEqual(acc["unaccounted_tensors"], 0)
-        self.assertEqual(acc["exported_haiku_records"], 361)
+        self.assertEqual(acc["exported_haiku_records"], 484)
+        self.assertEqual(acc["mapped_checkpoint_tensors"], 4446)
         self.assertEqual(
             acc["mapped_checkpoint_tensors"] + acc["skipped_checkpoint_tensors"],
             acc["total_checkpoint_tensors"],
         )
+        exported_names = {f"{s}/{n}" for s, n, _ in records}
+        for unused in (
+            "diffuser/evoformer/rna_template_embedding/input_s_ln/scale",
+            "diffuser/evoformer/rna_template_embedding/linear_1d_i/weights",
+            "diffuser/evoformer/rna_template_embedding/linear_2d/weights",
+            "diffuser/evoformer/rna_template_embedding/linear_contact/weights",
+        ):
+            self.assertNotIn(unused, exported_names)
 
         # Adding a single unknown key MUST raise ValueError (watch the gate fail!)
         sd_extra = dict(sd)
@@ -252,7 +293,7 @@ class ConvertNucleoBlobTests(unittest.TestCase):
             conv.convert_state_dict(sd, nucleo_config=None)
         # Explicit opt-in allows conversion when metadata is absent
         records, acc = conv.convert_state_dict(sd, nucleo_config=None, assume_empty_returns_zero=True)
-        self.assertEqual(len(records), 361)
+        self.assertEqual(len(records), 484)
         self.assertEqual(acc["unaccounted_tensors"], 0)
         # Explicit opt-in MUST NOT override a checkpoint that explicitly declares empty_returns_zero=False
         with self.assertRaisesRegex(ValueError, "empty_returns_zero"):
@@ -332,6 +373,79 @@ class ConvertNucleoBlobTests(unittest.TestCase):
         out_proj = by_name["diffuser/evoformer/__layer_stack_no_per_layer_1/trunk_pairformer/triangle_multiplication_outgoing/projection/weights"][0]
         np.testing.assert_allclose(out_proj[:, 0::2], sd["pairformer_stack.blocks.0.tri_mul_out.linear_a_p.weight"].T)
         np.testing.assert_allclose(out_proj[:, 1::2], sd["pairformer_stack.blocks.0.tri_mul_out.linear_b_p.weight"].T)
+        # RnaTemplateEmbedder: s1[..., None, :, :] (col j) -> linear_s_col, s2[..., None, :] (row i) -> linear_s_row
+        np.testing.assert_allclose(
+            by_name["diffuser/evoformer/rna_template_embedding/linear_s_col/weights"],
+            sd["template_embedder.linear_no_bias_s1.weight"].T[conv.S_INPUTS_PERM_447],
+        )
+        np.testing.assert_allclose(
+            by_name["diffuser/evoformer/rna_template_embedding/linear_s_row/weights"],
+            sd["template_embedder.linear_no_bias_s2.weight"].T[conv.S_INPUTS_PERM_447],
+        )
+        np.testing.assert_allclose(
+            by_name["diffuser/evoformer/rna_template_embedding/linear_d/weights"],
+            sd["template_embedder.linear_no_bias_d.weight"].T,
+        )
+        # ContactMapModule: lin_s1[:, None] (row i) -> lin_s1, lin_s2[None] (col j) -> lin_s2, lin_contact [5, 128]
+        np.testing.assert_allclose(
+            by_name["diffuser/evoformer/contact_map_module/lin_s1/weights"],
+            sd["contact_map_module.lin_s1.weight"].T[conv.S_INPUTS_PERM_447],
+        )
+        np.testing.assert_allclose(
+            by_name["diffuser/evoformer/contact_map_module/lin_s2/weights"],
+            sd["contact_map_module.lin_s2.weight"].T[conv.S_INPUTS_PERM_447],
+        )
+        np.testing.assert_allclose(
+            by_name["diffuser/evoformer/contact_map_module/lin_contact/weights"],
+            sd["contact_map_module.lin_contact.weight"].T,
+        )
+        self.assertEqual(
+            by_name["diffuser/evoformer/contact_map_module/__layer_stack_no_per_layer/contact_pairformer/single_attention_q_projection/bias"].shape,
+            (4, 16, 24),
+        )
+        self.assertEqual(
+            by_name["diffuser/evoformer/rna_template_embedding/__layer_stack_no_per_layer/rna_template_pairformer/pair_attention1/act_norm/scale"].shape,
+            (2, 128),
+        )
+
+    def test_rejects_missing_conditioning_tensors(self) -> None:
+        cfg = {"flags": {"model.template_embedder.empty_returns_zero": True}}
+        for missing_key in ("contact_map_module.lin_contact.weight", "template_embedder.linear_no_bias_d.weight"):
+            sd = _make_synthetic_state_dict()
+            del sd[missing_key]
+            with self.assertRaises(KeyError):
+                conv.convert_state_dict(sd, nucleo_config=cfg)
+
+    def test_load_checkpoint_fails_closed_without_unsafe_load(self) -> None:
+        calls: list[bool] = []
+
+        def fake_torch_load(path, map_location="cpu", weights_only=True):
+            calls.append(weights_only)
+            if weights_only:
+                raise RuntimeError("WeightsUnpickler error: unsupported global")
+            return {"model": {"ok": 1}}
+
+        # Default (unsafe_load=False) MUST fail closed and never retry with weights_only=False
+        with self.assertRaisesRegex(RuntimeError, "--unsafe-load"):
+            conv.load_checkpoint("fake.pt", unsafe_load=False, loader=fake_torch_load)
+        self.assertEqual(calls, [True])
+
+        # Explicit opt-in (unsafe_load=True) retries with weights_only=False
+        calls.clear()
+        loaded = conv.load_checkpoint("fake.pt", unsafe_load=True, loader=fake_torch_load)
+        self.assertEqual(loaded, {"model": {"ok": 1}})
+        self.assertEqual(calls, [True, False])
+
+        # When safe load succeeds, weights_only=False is never attempted
+        safe_calls: list[bool] = []
+
+        def safe_torch_load(path, map_location="cpu", weights_only=True):
+            safe_calls.append(weights_only)
+            return {"model": {"safe": 1}}
+
+        loaded_safe = conv.load_checkpoint("safe.pt", unsafe_load=False, loader=safe_torch_load)
+        self.assertEqual(loaded_safe, {"model": {"safe": 1}})
+        self.assertEqual(safe_calls, [True])
 
 
 if __name__ == "__main__":

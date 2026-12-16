@@ -20,7 +20,194 @@ export const CONTACT_CLASSES = Object.freeze({
 });
 
 /** Which families read constraints, and as what. */
-export const CONSTRAINT_FAMILIES = Object.freeze({ boltz2: "boltz2", chai1: "chai1" });
+export const CONSTRAINT_FAMILIES = Object.freeze({ boltz2: "boltz2", chai1: "chai1", nucleo: "nucleo" });
+
+const DBN_OPEN = { "(": ")", "[": "]", "{": "}", "<": ">" };
+const DBN_CLOSE = { ")": "(", "]": "[", "}": "{", ">": "<" };
+const DBN_UNPAIRED = new Set([".", "-", ",", "_"]);
+
+function isAsciiUpper(ch) {
+  const c = ch.charCodeAt(0);
+  return c >= 65 && c <= 90;
+}
+
+function isAsciiLower(ch) {
+  const c = ch.charCodeAt(0);
+  return c >= 97 && c <= 122;
+}
+
+/**
+ * Normalise a caller-supplied `secondaryStructure` option: strip whitespace and treat empty / whitespace-only
+ * values (string, array, or chain map) as absent (`undefined`). Invalid types pass through to `parseDotBracket`.
+ */
+export function normalizeSecondaryStructure(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") {
+    const stripped = value.replace(/\s+/g, "");
+    return stripped.length === 0 ? undefined : stripped;
+  }
+  if (Array.isArray(value)) {
+    const cleaned = value.map((v) => (typeof v === "string" ? v.replace(/\s+/g, "") : v));
+    const hasAny = cleaned.some((v) => v !== null && v !== undefined && v !== "");
+    return hasAny ? cleaned : undefined;
+  }
+  if (typeof value === "object") {
+    const cleaned = {};
+    let hasAny = false;
+    for (const [k, v] of Object.entries(value)) {
+      const next = typeof v === "string" ? v.replace(/\s+/g, "") : v;
+      if (next !== null && next !== undefined && next !== "") {
+        cleaned[k] = next;
+        hasAny = true;
+      }
+    }
+    return hasAny ? cleaned : undefined;
+  }
+  return value;
+}
+
+/**
+ * Parse dot-bracket secondary structure (standard `()`, pseudoknot `[] {} <>` and letter pairs `A/a`, `B/b`, ...,
+ * unpaired `. - , _`, and multi-chain `:`/`&` separators) into 0-based residue pairs.
+ *
+ * Mirrors `nucleo/data/conditioning/contacts.py:pairs_from_dot_bracket`, extending single-string multi-chain
+ * inputs with unambiguous `:`/`&` chain separators (`:` is never treated as an unpaired symbol).
+ *
+ * @param {string | (string|null|undefined)[] | Record<string, string>} dotBracket
+ * @param {number[]} [expectedLengths] residue count per polymer chain
+ * @returns {Array<[{chain: number, index: number}, {chain: number, index: number}]>}
+ */
+export function parseDotBracket(dotBracket, expectedLengths = undefined) {
+  /** @type {Array<{chain: number, text: string}>} */
+  const segments = [];
+  if (typeof dotBracket === "string") {
+    const cleaned = dotBracket.replace(/\s+/g, "");
+    const hasSep = cleaned.includes("&") || cleaned.includes(":");
+    if (expectedLengths !== undefined && expectedLengths.length > 1) {
+      const total = expectedLengths.reduce((a, b) => a + b, 0);
+      if (hasSep) {
+        const parts = cleaned.split(/[&:]/);
+        if (parts.length !== expectedLengths.length) {
+          throw new Error(`secondaryStructure has ${parts.length} chain segment(s) for ${expectedLengths.length} polymer chains`);
+        }
+        parts.forEach((text, chain) => segments.push({ chain, text }));
+      } else if (cleaned.length === total) {
+        let offset = 0;
+        expectedLengths.forEach((len, chain) => {
+          segments.push({ chain, text: cleaned.slice(offset, offset + len) });
+          offset += len;
+        });
+      } else {
+        throw new Error(`secondaryStructure has ${cleaned.length} characters for ${total} residues across ${expectedLengths.length} chains`);
+      }
+    } else {
+      segments.push({ chain: 0, text: cleaned });
+    }
+  } else if (Array.isArray(dotBracket)) {
+    if (expectedLengths !== undefined && dotBracket.length > expectedLengths.length) {
+      throw new Error(`secondaryStructure has ${dotBracket.length} entries for ${expectedLengths.length} polymer chains`);
+    }
+    dotBracket.forEach((text, chain) => {
+      if (text !== null && text !== undefined && text !== "") {
+        segments.push({ chain, text: typeof text === "string" ? text.replace(/\s+/g, "") : text });
+      }
+    });
+  } else if (dotBracket !== null && typeof dotBracket === "object") {
+    for (const [key, text] of Object.entries(dotBracket)) {
+      let chain;
+      if (/^\d+$/.test(key)) chain = Number(key);
+      else if (/^chain_\d+$/.test(key)) chain = Number(key.slice(6));
+      else if (key.length === 1 && isAsciiUpper(key)) chain = key.charCodeAt(0) - 65;
+      else throw new Error(`secondaryStructure: invalid chain key ${JSON.stringify(key)}`);
+      if (expectedLengths !== undefined && (chain < 0 || chain >= expectedLengths.length)) {
+        throw new Error(`secondaryStructure: chain ${JSON.stringify(key)} out of range for ${expectedLengths.length} polymer chains`);
+      }
+      if (text !== null && text !== undefined && text !== "") {
+        segments.push({ chain, text: typeof text === "string" ? text.replace(/\s+/g, "") : text });
+      }
+    }
+  } else {
+    throw new Error("secondaryStructure must be a dot-bracket string, array of strings, or chain map");
+  }
+
+  for (const { chain, text } of segments) {
+    if (typeof text !== "string") {
+      throw new Error(`secondaryStructure chain ${chain}: expected dot-bracket string`);
+    }
+    if (expectedLengths !== undefined && text.length !== expectedLengths[chain]) {
+      throw new Error(`secondaryStructure chain ${chain}: ${text.length} characters for ${expectedLengths[chain]} residues`);
+    }
+  }
+
+  /** @type {Map<string, Array<{chain: number, index: number}>>} */
+  const stacks = new Map();
+  const pairs = [];
+  for (const { chain, text } of segments) {
+    for (let k = 0; k < text.length; k += 1) {
+      const ch = text[k];
+      if (DBN_OPEN[ch] !== undefined || isAsciiUpper(ch)) {
+        let stack = stacks.get(ch);
+        if (stack === undefined) { stack = []; stacks.set(ch, stack); }
+        stack.push({ chain, index: k });
+      } else if (DBN_CLOSE[ch] !== undefined || isAsciiLower(ch)) {
+        const opener = isAsciiLower(ch) ? ch.toUpperCase() : DBN_CLOSE[ch];
+        const stack = stacks.get(opener);
+        if (stack === undefined || stack.length === 0) {
+          throw new Error(`secondaryStructure chain ${chain}: unbalanced ${JSON.stringify(ch)} at position ${k + 1}`);
+        }
+        const left = stack.pop();
+        pairs.push([left, { chain, index: k }]);
+      } else if (!DBN_UNPAIRED.has(ch)) {
+        throw new Error(`secondaryStructure chain ${chain}: unknown character ${JSON.stringify(ch)} at position ${k + 1}`);
+      }
+    }
+  }
+  for (const [opener, stack] of stacks) {
+    if (stack.length > 0) {
+      const at = stack[stack.length - 1];
+      throw new Error(`secondaryStructure chain ${at.chain}: unclosed ${JSON.stringify(opener)} at position ${at.index + 1}`);
+    }
+  }
+  return pairs;
+}
+
+/** True when input carries a Nucleo contact map with at least one known pair (`ContactMapModule.has_input`). */
+export function hasContactMap(input) {
+  const cm = input?.contactMap;
+  const mask = input?.contactMapMask;
+  if (cm === undefined || cm === null || mask === undefined || mask === null) return false;
+  for (let i = 0; i < mask.length; i += 1) {
+    if (mask[i] > 0) return true;
+  }
+  return false;
+}
+
+/** Pack `(contactMap, contactMapMask)` into `[pairs, 2]` float32 (`[cm * mask, mask]`) for GPU shaders. */
+export function packContactMapPairs(contactMap, contactMapMask, tokens) {
+  const pairs = tokens * tokens;
+  if (contactMap.length !== pairs || contactMapMask.length !== pairs) {
+    throw new Error(`contactMap/contactMapMask have ${contactMap.length}/${contactMapMask.length} entries; expected ${pairs}`);
+  }
+  const packed = new Float32Array(pairs * 2);
+  for (let p = 0; p < pairs; p += 1) {
+    const rawMask = contactMapMask[p];
+    if (!Number.isFinite(rawMask)) {
+      throw new Error(`contactMapMask contains non-finite value at pair ${p}`);
+    }
+    const m = rawMask > 0 ? 1 : 0;
+    if (m > 0) {
+      const v = contactMap[p];
+      if (!Number.isFinite(v)) {
+        throw new Error(`contactMap contains non-finite value at pair ${p}`);
+      }
+      packed[p * 2] = v;
+    } else {
+      packed[p * 2] = 0;
+    }
+    packed[p * 2 + 1] = m;
+  }
+  return packed;
+}
 
 const PROTEIN_LETTERS = "ARNDCQEGHILKMFPSTWYVX";
 
@@ -163,6 +350,129 @@ function chai1Features(batch, constraints) {
 }
 
 /**
+ * Nucleo's ContactMapModule features (`nucleo/data/conditioning/contacts.py`):
+ * symmetric `contactMap` [N*N] float32 (>0 in contact, <0 far apart, 0 known in-between)
+ * and `contactMapMask` [N*N] float32 (1 where known, 0 where unknown).
+ */
+function nucleoFeatures(batch, constraints) {
+  const tokens = constraintTokens(batch);
+  const n = tokens.length;
+  const contactMap = new Float32Array(n * n);
+  const contactMapMask = new Float32Array(n * n);
+
+  // Per polymer chain: ordered unique residue indices -> last token of each residue (`contacts.py:53`).
+  const nPolymer = polymerChains(batch);
+  const chainResTokens = Array.from({ length: nPolymer }, () => new Map());
+  tokens.forEach(([asym, residue], t) => {
+    if (asym >= 0 && asym < nPolymer) chainResTokens[asym].set(residue, t);
+  });
+  const chainOrderedTokens = chainResTokens.map((resMap) =>
+    [...resMap.entries()].sort(([a], [b]) => a - b).map(([, t]) => t));
+  const chainLengths = chainOrderedTokens.map((arr) => arr.length);
+
+  const resolveEnd = (end, where) => {
+    if (!Number.isInteger(end?.asym) || end.asym < 0) {
+      throw new Error(`${where} ${describe(end)}: asym must be a non-negative integer`);
+    }
+    const hasAtom = end.atom !== undefined && end.atom !== null && end.atom !== "";
+    let picked = -1;
+    tokens.forEach(([asym, residue, names], t) => {
+      if (asym === end.asym && residue === end.residue && (!hasAtom || names.has(end.atom))) {
+        picked = t;
+      }
+    });
+    if (picked < 0) throw new Error(`${where} ${describe(end)} names no token of the input`);
+    return picked;
+  };
+
+  let anyKnown = false;
+  constraints.forEach((c, k) => {
+    const where = `constraints[${k}]`;
+    if (c.force === true) {
+      throw new Error(`${where}: force (steering the sampler toward the constraint) is not implemented;`
+        + " drop it to condition the network only");
+    }
+    if (c.kind === "secondaryStructure") {
+      const weight = c.weight ?? 1.0;
+      if (typeof weight !== "number" || !Number.isFinite(weight)) {
+        throw new Error(`${where}: weight must be a finite number`);
+      }
+      if (c.asym !== undefined && (!Number.isInteger(c.asym) || c.asym < 0 || c.asym >= nPolymer)) {
+        throw new Error(`${where}: asym ${c.asym} must be an integer in [0, ${nPolymer - 1}]`);
+      }
+      const targetChains = c.asym !== undefined ? [chainLengths[c.asym]] : chainLengths;
+      const pairs = parseDotBracket(c.dotBracket, targetChains);
+      for (const [a, b] of pairs) {
+        const ca = c.asym !== undefined ? c.asym : a.chain;
+        const cb = c.asym !== undefined ? c.asym : b.chain;
+        const ti = chainOrderedTokens[ca][a.index];
+        const tj = chainOrderedTokens[cb][b.index];
+        contactMap[ti * n + tj] = weight;
+        contactMap[tj * n + ti] = weight;
+        contactMapMask[ti * n + tj] = 1;
+        contactMapMask[tj * n + ti] = 1;
+        anyKnown = true;
+      }
+    } else if (c.kind === "contact") {
+      const weight = c.weight ?? 1.0;
+      if (typeof weight !== "number" || !Number.isFinite(weight)) {
+        throw new Error(`${where}: weight must be a finite number`);
+      }
+      const i = resolveEnd(c.token1, `${where} token1`);
+      const j = resolveEnd(c.token2, `${where} token2`);
+      if (i === j) {
+        throw new Error(`${where}: self-contact on token ${i} is not allowed`);
+      }
+      contactMap[i * n + j] = weight;
+      contactMap[j * n + i] = weight;
+      contactMapMask[i * n + j] = 1;
+      contactMapMask[j * n + i] = 1;
+      anyKnown = true;
+    } else if (c.kind === "contactMatrix") {
+      if (c.contactMap?.length !== n * n || c.contactMapMask?.length !== n * n) {
+        throw new Error(`${where}: contactMatrix expects length ${n * n} arrays`);
+      }
+      for (let i = 0; i < n; i += 1) {
+        for (let j = i; j < n; j += 1) {
+          const pij = i * n + j;
+          const pji = j * n + i;
+          const mijRaw = c.contactMapMask[pij];
+          const mjiRaw = c.contactMapMask[pji];
+          if (!Number.isFinite(mijRaw) || !Number.isFinite(mjiRaw)) {
+            throw new Error(`${where}: contactMapMask contains non-finite value at (${i}, ${j})`);
+          }
+          const mij = mijRaw > 0;
+          const mji = mjiRaw > 0;
+          if (!mij && !mji) continue;
+          if (i === j) {
+            throw new Error(`${where}: diagonal contact at (${i}, ${i}) is not allowed`);
+          }
+          const vij = c.contactMap[pij];
+          const vji = c.contactMap[pji];
+          if ((mij && !Number.isFinite(vij)) || (mji && !Number.isFinite(vji))) {
+            throw new Error(`${where}: contactMap contains non-finite value at (${i}, ${j})`);
+          }
+          if (mij && mji && vij !== vji) {
+            throw new Error(`${where}: contactMap is asymmetric at (${i}, ${j}) (${vij} !== ${vji})`);
+          }
+          // Mirror cleanly when only one triangle is populated; both triangles agree when both are masked.
+          const v = mij ? vij : vji;
+          contactMap[pij] = v;
+          contactMap[pji] = v;
+          contactMapMask[pij] = 1;
+          contactMapMask[pji] = 1;
+          anyKnown = true;
+        }
+      }
+    } else {
+      throw new Error(`${where}: nucleo1 supports secondaryStructure, contact, and contactMatrix constraints (got ${c.kind})`);
+    }
+  });
+  // Deliberate: an all-dots secondaryStructure sets no known pairs (anyKnown === false) and folds unconditioned.
+  return anyKnown ? { contactMap, contactMapMask } : {};
+}
+
+/**
  * The constraint features `family` reads, written onto `batch`. A family that was not trained on constraints
  * refuses them rather than folding as if there were none.
  *
@@ -173,9 +483,13 @@ function chai1Features(batch, constraints) {
  */
 export function applyConstraints(batch, constraints, family, model = "this model") {
   if (constraints === undefined || constraints === null || constraints.length === 0) return batch;
-  if (family !== "boltz2" && family !== "chai1") {
+  if (family !== "boltz2" && family !== "chai1" && family !== "nucleo") {
     throw new Error(`${model} was not trained with pocket or contact conditioning and cannot honour the job's`
-      + " constraints; boltz2 and chai1 take pocket and contact constraints");
+      + " constraints; boltz2, chai1, and nucleo1 take contact/secondary-structure constraints");
+  }
+  if (family === "nucleo") {
+    Object.assign(batch, nucleoFeatures(batch, constraints));
+    return batch;
   }
   constraints.forEach((c, k) => {
     if (c.kind !== "pocket" && c.kind !== "contact") throw new Error(`constraints[${k}]: kind ${c.kind}`);

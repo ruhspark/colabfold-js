@@ -62,7 +62,8 @@ import { af3TmScores, chainTmInfo, tmPerBinFor, tmScoreD0, tmScoreRnaD0, tmTerms
 import { normalFrom } from "../../../shared/af3/random.js";
 import { mcDropoutApplies, mcDropoutKey, mcDropoutThreshold, markPairedCodes } from "../../../shared/af3/msa-draw.js";
 import { chiralCentres, coverageOf, multichainMaskFor } from "../../../shared/af3/featurise/template-features.js";
-import { boltz2ContactTable } from "../../../shared/af3/featurise/constraints.js";
+import { boltz2ContactTable, hasContactMap, packContactMapPairs } from "../../../shared/af3/featurise/constraints.js";
+import { normalizeRnaTemplateSlots, packRnaTemplateSlot } from "../../../shared/af3/featurise/rna-template.js";
 import { fusedTemplateFeatures } from "../../../shared/af3/featurise/template-fused-features.js";
 import { protenixSlotPadding } from "../../../shared/af3/featurise/template-input.js";
 import { templatePolicyFor } from "../../../shared/af3/dialect.js";
@@ -78,6 +79,12 @@ import {
   slotCodes, slotGeometry, templateEmbeddingSteps, uploadTemplateWeights,
   releaseTemplateWeights, padFeatureRows,
 } from "../trunk/template.js";
+import {
+  releaseRnaTemplateWeights, rnaTemplateEmbeddingSteps, uploadRnaTemplateWeights,
+} from "../trunk/rna-template.js";
+import {
+  releaseContactMapWeights, uploadContactMapWeights,
+} from "../trunk/contact-map.js";
 import { uploadPairformerBlockWeights, releasePairformerBlockWeights }
   from "../trunk/pairformer-block.js";
 import { uploadEmbedderWeights, releaseEmbedderWeights } from "../trunk/embedder.js";
@@ -220,7 +227,12 @@ export function* uploadAf3WeightsSteps(execution, weights) {
   const embedder = uploadEmbedderWeights(execution, trunk.embedder);
   yield piece;
   const template = trunk.template === undefined || trunk.template === null
-    ? undefined : uploadTemplateWeights(execution, trunk.template);
+    ? undefined
+    : trunk.template.rnaTemplate === true
+      ? uploadRnaTemplateWeights(execution, trunk.template)
+      : uploadTemplateWeights(execution, trunk.template);
+  const contactMap = trunk.contactMap === undefined || trunk.contactMap === null
+    ? undefined : uploadContactMapWeights(execution, trunk.contactMap);
   const msaBlocks = [];
   for (const block of trunk.msaBlocks) {
     msaBlocks.push(uploadMsaBlockWeights(execution, block));
@@ -313,7 +325,7 @@ export function* uploadAf3WeightsSteps(execution, weights) {
     // fills in the two projection biases rosettafold3 has and AF3 does not.
     // Uploading that tree generically compiles and then refuses with "cOuter
     // must be a multiple of 4, got undefined".
-    embedder, template, msaBlocks, pairformerBlocks, pairMixerBlocks, pairWidth, distogram,
+    embedder, template, contactMap, msaBlocks, pairformerBlocks, pairMixerBlocks, pairWidth, distogram,
     // The diffusion head's own tree, and the per-atom conditioning's reference
     // table, which `targetFeat` and the head both read.
     diffusion,
@@ -340,7 +352,11 @@ export function releaseAf3Weights(execution, uploaded) {
   for (const block of uploaded.msaBlocks) releaseMsaBlockWeights(execution, block);
   releaseConditioningWeights(execution, uploaded.targetFeat.reference);
   releaseConditioningWeights(execution, uploaded.atomReference);
-  if (uploaded.template !== undefined) releaseTemplateWeights(execution, uploaded.template);
+  if (uploaded.template !== undefined) {
+    if (uploaded.template.rnaTemplate === true) releaseRnaTemplateWeights(execution, uploaded.template);
+    else releaseTemplateWeights(execution, uploaded.template);
+  }
+  if (uploaded.contactMap !== undefined) releaseContactMapWeights(execution, uploaded.contactMap);
   for (const block of uploaded.pairformerBlocks) {
     releasePairformerBlockWeights(execution, block);
   }
@@ -687,8 +703,16 @@ export async function foldPrograms(execution, call) {
 export function* foldAf3Steps(execution, call) {
   const { batch, weights, hostWeights, msa } = call;
   const dialect = weights.dialect;
-  if (dialect?.noTemplateEmbedder === true && (call.templateSlots?.length ?? 0) > 0) {
-    throw new Error("this model bundle has no template embedder and cannot accept templates");
+  if (weights.template === undefined) {
+    if (dialect?.rnaTemplateEmbedder !== true) {
+      throw new Error("weights.template is absent and its dialect does not declare rnaTemplateEmbedder");
+    }
+    if ((call.templateSlots?.length ?? 0) > 0) {
+      throw new Error("this model bundle has no template embedder and cannot accept templates");
+    }
+  }
+  if (weights.contactMap === undefined && hasContactMap(batch)) {
+    throw new Error("this model bundle has no contact_map_module and cannot accept secondary structure or contact constraints");
   }
   const recycles = call.recycles ?? dialect?.defaultRecycles ?? 0;
   const steps = call.steps ?? dialect?.defaultSteps ?? 200;
@@ -803,14 +827,21 @@ export function* foldAf3Steps(execution, call) {
   }
 
   // The template slots, built once: they do not depend on the pass.
-  // Skip template slot construction and upload when the bundle has no template embedder (`noTemplateEmbedder`).
   let codes = [];
   let geometry = [];
   let repeats = [];
   let repeatOf = [];
   let fusedTemplate;
   let fusedPasses;
-  if (weights.template !== undefined) {
+  let rnaSlotGeoms;
+  const cmPairTensor = hasContactMap(batch)
+    ? upload(packContactMapPairs(batch.contactMap, batch.contactMapMask, tokens), "nucleo.cm.pair")
+    : undefined;
+  if (weights.template?.rnaTemplate === true) {
+    const rnaSlots = normalizeRnaTemplateSlots(call.templateSlots, tokens);
+    rnaSlotGeoms = rnaSlots.map((slot, idx) => upload(
+      packRnaTemplateSlot(slot, tokens), `nucleo.rna-tpl.geom.${idx}`));
+  } else if (weights.template !== undefined) {
     // (Protenix, Mol-1, OpenDDE: each chain padded with zero slots after its templates - protenixSlotPadding)
     const templateSlots = weights.dialect?.protenixTemplateSlots === true && call.templateSlots !== undefined
       ? protenixSlotPadding(call.templateSlots, batch.asymId) : call.templateSlots;
@@ -916,7 +947,19 @@ export function* foldAf3Steps(execution, call) {
     // "an empty slot is not a no-op": the query term and the bias are outside
     // the slot mask, so a template-free fold still gets a pair update.
     let templateUpdate;
-    if (weights.template !== undefined) {
+    if (weights.template?.rnaTemplate === true) {
+      if ((rnaSlotGeoms?.length ?? 0) > 0) {
+        call.onStage?.("trunk-stage", { name: "template", pass, passes });
+        templateUpdate = yield* rnaTemplateEmbeddingSteps(execution, {
+          pair: embedded.pair, targetFeat: targetFeatTensor, pairMask: batchTensors.pairMask,
+          tokens, weights: weights.template, slotGeoms: rnaSlotGeoms,
+          swapTransposedBias: flags.swapTransposedBias,
+          divideByLength: flags.divideByLength,
+        });
+        call.onStage?.("template", { pass, templates: rnaSlotGeoms.length });
+        yield { stage: "template", pass };
+      }
+    } else if (weights.template !== undefined) {
       call.onStage?.("trunk-stage", { name: "template", pass, passes });
       templateUpdate = yield* templateEmbeddingSteps(execution, {
         pair: embedded.pair, pairMask: batchTensors.pairMask,
@@ -933,6 +976,7 @@ export function* foldAf3Steps(execution, call) {
     if (weights.msaBlocks.length > 0) call.onStage?.("trunk-stage", { name: "msa-stack", pass, passes });
     const trunkSteps = runTrunkSteps(execution, {
       embedded, templateUpdate,
+      ...(cmPairTensor !== undefined ? { contactMap: weights.contactMap, cmPair: cmPairTensor, targetFeat: targetFeatTensor } : {}),
       msaMask, pairMask: batchTensors.pairMask, seqMask: batchTensors.seqMask,
       contactBins: batchTensors.contactBins,
       halfLogits: weights.distogram.halfLogits,

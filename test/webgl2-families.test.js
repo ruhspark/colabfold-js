@@ -15,14 +15,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AF3_FAMILIES, WEBGL2_FAMILIES } from "../shared/bundles/manifests/index.js";
-import { dialectFor } from "../shared/af3/dialect.js";
 
 /** OpenDDE re-tokenises after the trunk, which the WebGL2 fold has not ported. */
 const STRUCTURAL_TOKENS = ["opendde"];
 
-/** The two template embedders' tensors: a bundle carries one (or neither when declared template-free). */
+/** The template embedders' tensors: every family on WEBGL2_FAMILIES carries one of the three. */
 const UNFUSED = "template_pair_embedding_8";
 const FUSED = "template_embedding/a_proj";
+const RNA_TEMPLATE = "rna_template_embedding/linear_d";
 
 async function tensorNames(family) {
   const module = await import(`../shared/bundles/manifests/${family}.js`);
@@ -36,19 +36,15 @@ test("WEBGL2_FAMILIES is a subset of the AF3 lineage", () => {
   }
 });
 
-test("every family on the list has a template embedder the WebGL2 port implements (or is declared template-free), and does not re-tokenise",
+test("every family on the list has a template embedder the WebGL2 port implements, and does not re-tokenise",
   async () => {
     for (const family of WEBGL2_FAMILIES) {
       const names = await tensorNames(family);
       const hasUnfused = names.some((name) => name.includes(UNFUSED));
       const hasFused = names.some((name) => name.includes(FUSED));
-      if (dialectFor(family).noTemplateEmbedder === true) {
-        assert.ok(!hasUnfused && !hasFused,
-          `${family} declares noTemplateEmbedder but its manifest still carries template tensors`);
-      } else {
-        assert.ok(hasUnfused || hasFused,
-          `${family} is on WEBGL2_FAMILIES but its manifest has neither template embedder`);
-      }
+      const hasRnaTemplate = names.some((name) => name.includes(RNA_TEMPLATE));
+      assert.ok(hasUnfused || hasFused || hasRnaTemplate,
+        `${family} is on WEBGL2_FAMILIES but its manifest has no supported template embedder`);
       assert.ok(!STRUCTURAL_TOKENS.includes(family),
         `${family} re-tokenises after the trunk, which the WebGL2 fold has not ported`);
     }

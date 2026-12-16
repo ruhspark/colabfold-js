@@ -33,6 +33,7 @@ import {
 import {
   DGRAM_BINS, coverageOf, multichainMaskFor, templateGeometry,
 } from "../../../shared/af3/featurise/template-features.js";
+import { normalizeRnaTemplateSlots, packRnaTemplateSlot } from "../../../shared/af3/featurise/rna-template.js";
 
 const RESTYPES = 31;
 
@@ -390,4 +391,63 @@ export function templateEmbedding(input, weights, dialect) {
     summed[index] = Math.max(0, summed[index] * scale);
   }
   return linear(summed, pairs, CHANNELS, weights.queryChannels, weights.outputLinear);
+}
+
+/**
+ * Nucleo's RnaTemplateEmbedder (Supplementary Algorithm 3, `empty_returns_zero=True`):
+ *   z_init[i, j] = sRow(targetFeat[i]) + sCol(targetFeat[j])
+ *   for each slot:
+ *     z_pair = z_init + z + W_d[bin(dist)] + dist * W_d_raw
+ *     z_pair = layernorm_z(pairformer_pair_track_2x(z_pair))
+ *     z_template += z_pair
+ *   return final_linear_no_bias(z_template / n_templates)   (NO relu, exact / n_templates)
+ *
+ * Returns null when no RNA template slots are supplied (exact no-op).
+ */
+export function rnaTemplateEmbedding(input, weights, dialect) {
+  const { tokens, pair, pairMask, targetFeat } = input;
+  const slots = normalizeRnaTemplateSlots(input.slots ?? input.templateSlots, tokens);
+  if (slots.length === 0) return null;
+  const CHANNELS = stackChannels(weights);
+  const pairs = tokens * tokens;
+
+  const sRow = linear(targetFeat, tokens, weights.targetFeatWidth, CHANNELS, weights.sRow);
+  const sCol = linear(targetFeat, tokens, weights.targetFeatWidth, CHANNELS, weights.sCol);
+  const zInit = new Float32Array(pairs * CHANNELS);
+  for (let i = 0; i < tokens; i += 1) {
+    const rowOff = i * CHANNELS;
+    for (let j = 0; j < tokens; j += 1) {
+      const colOff = j * CHANNELS;
+      const base = (i * tokens + j) * CHANNELS;
+      for (let c = 0; c < CHANNELS; c += 1) zInit[base + c] = sRow[rowOff + c] + sCol[colOff + c];
+    }
+  }
+
+  const summed = new Float32Array(pairs * CHANNELS);
+  for (let sIdx = 0; sIdx < slots.length; sIdx += 1) {
+    const geom = packRnaTemplateSlot(slots[sIdx], tokens);
+    const act = new Float32Array(pairs * CHANNELS);
+    for (let p = 0; p < pairs; p += 1) {
+      const base = p * CHANNELS;
+      const binPlusOne = geom[p * 2];
+      const dist = geom[p * 2 + 1];
+      const dOff = binPlusOne > 0 ? (binPlusOne - 1) * CHANNELS : -1;
+      for (let c = 0; c < CHANNELS; c += 1) {
+        let v = zInit[base + c] + pair[base + c] + dist * weights.linearDRaw[c];
+        if (dOff >= 0) v += weights.linearD[dOff + c];
+        act[base + c] = v;
+      }
+    }
+    let embedded = act;
+    for (let index = 0; index < weights.blocks.length; index += 1) {
+      embedded = templateBlock(embedded, pairMask, tokens, weights.blocks[index], dialect, CHANNELS);
+    }
+    embedded = layerNorm(embedded, pairs, CHANNELS, weights.outputLayerNormScale, weights.outputLayerNormOffset);
+    input.onSlot?.(sIdx, embedded);
+    for (let index = 0; index < summed.length; index += 1) summed[index] += embedded[index];
+  }
+
+  const invN = 1 / slots.length;
+  for (let index = 0; index < summed.length; index += 1) summed[index] *= invN;
+  return linear(summed, pairs, CHANNELS, CHANNELS, weights.outputLinear);
 }

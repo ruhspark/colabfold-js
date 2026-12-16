@@ -9,14 +9,29 @@ Nucleo is licensed under the Apache License 2.0:
 - Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 - Protenix backbone: Copyright 2024 ByteDance and/or its affiliates.
 
-## Core Scope & Conventions
+## Scope & Conditioning Conventions
 
-Core unconditioned folding supports single-sequence inputs and optional `.a3m` RNA/protein/complex MSAs:
-- **Checkpoint requirement:** Targets `nucleo_post_casp` (`model.template_embedder.empty_returns_zero=True`), where empty templates are an exact no-op. `tools/convert_nucleo_blob.py` refuses CASP fleet checkpoints (`empty_returns_zero=False`, which double `z += z` on empty templates) and fails closed if `nucleo_config` is absent unless `--assume-empty-returns-zero` is passed explicitly.
+Supports single-sequence and `.a3m` MSA folding plus **Nucleo conditioning** (`ContactMapModule` + `RnaTemplateEmbedder`) across CPU, WebGPU, and WebGL2:
+- **Checkpoint requirement:** Targets `nucleo_post_casp` (`model.template_embedder.empty_returns_zero=True`), where empty templates are an exact no-op. `tools/convert_nucleo_blob.py` loads with `weights_only=True` (fail-closed unless `--unsafe-load` is explicitly passed), refuses CASP fleet checkpoints (`empty_returns_zero=False`, which double `z += z` on empty templates), and fails closed if `nucleo_config` is absent unless `--assume-empty-returns-zero` is passed explicitly.
 - **Operating point:** Upstream defaults `N_cycle = 10` (`defaultRecycles: 9`, ten trunk passes) and `N_step = 200` (`defaultSteps: 200`), overridable by callers.
-- **Dialect (`NUCLEO1`):** Inherits `PROTENIX2` with `pairInitFromSingle: true`, `recycleMcDropout: null`, `entityKey: "chain"` (distinct entities per identical polymer chain; ligands remain grouped), `familyMsa: "nucleo"` (enables RNA-only MSAs and Nucleo's unpaired-first single-protein paired merge without altering `protenix2`/`mol1`), `nucleicUnknownRepC1: true` (`C1'` representative atom for unknown `N`/`DN`), `rnaPtm: true` (scopes `ptm_rna` strictly to `NUCLEO1` so other AF3-lineage RNA folds keep unchanged shaders, buffers, and JSON), and `noTemplateEmbedder: true` (refuses user-supplied templates rather than silently dropping them).
-- **`ptm_rna`:** US-align RNA $d_0$ (`tmScoreRnaD0`) computed over RNA tokens across CPU, WebGPU (within the 8-storage-binding floor via a single RNA-length-independent `pairHeads` shader reading scalar $d_0^2$ appended past `chain_info`), and WebGL2. Emitted as `ptm_rna` in confidence JSON only when `dialect.rnaPtm` is true and RNA tokens are present; omitted (`undefined`) when no RNA tokens exist (matching `colabfold-js`'s absent-when-inapplicable convention rather than upstream's `0.0` placeholder).
-- **Out of core scope (deferred):** `RnaTemplateEmbedder`, `ContactMapModule`, and `ChemicalMappingHead`.
+- **Dialect (`NUCLEO1`):** Inherits `PROTENIX2` with `pairInitFromSingle: true`, `recycleMcDropout: null`, `entityKey: "chain"` (distinct entities per identical polymer chain; ligands remain grouped), `familyMsa: "nucleo"`, `constraintFamily: "nucleo"`, `nucleicUnknownRepC1: true`, `rnaPtm: true`, `rnaTemplateEmbedder: true`, and `contactMapModule: true`. Backward-compatible with older core-only `nucleo1` bundles when unconditioned; refuses user templates or secondary-structure/contact constraints loudly if a bundle lacks those tensors.
+- **`ContactMapModule` (Supplementary Algorithm 4):** Runs after `MSAModule` and before the 48-block `PairformerStack` (`z += dz; s += ds`), skipped as an exact no-op when no contacts are supplied. Supports dot-bracket secondary structure (`(...)`, pseudoknot `[...]`, `{...}`, `<...>`, `Aa`/`Bb`, unpaired `.-,_`, unambiguous multi-chain `:`/`&` separators, chain maps) and explicit signed contacts (`weight > 0` in contact, `< 0` far apart, `0` known in-between) via `options.secondaryStructure` / `options.constraints` (`shared/af3/featurise/constraints.js`).
+- **`RnaTemplateEmbedder` (Supplementary Algorithm 3):** Runs before `MSAModule` (`z += z_tpl`), exact no-op when no template slots are supplied (`empty_returns_zero=True`). Featurizes PDB/mmCIF RNA `C1'`/`C1*` coordinates (full, partial/masked via `ranges`/`residueMap`, and multi-slot averaging up to `MAX_RNA_TEMPLATE_SLOTS = 4`) with Nucleo's strict open-interval 39-bin distogram (`3.25..52.0 Å`, step `1.25 Å`) + raw distance (`shared/af3/featurise/rna-template.js`).
+- **`ptm_rna`:** US-align RNA $d_0$ (`tmScoreRnaD0`) computed over RNA tokens across CPU, WebGPU (within the 8-storage-binding floor via a single RNA-length-independent `pairHeads` shader reading scalar $d_0^2$ appended past `chain_info`), and WebGL2. Emitted as `ptm_rna` in confidence JSON only when `dialect.rnaPtm` is true and RNA tokens are present.
+- **Usage:**
+  ```js
+  // Dot-bracket secondary structure (incl. pseudoknots) + explicit contacts
+  const { batch } = af3BatchFromA3m("GGCCGAAGCGCACGGCCAAUAAGCGCAA", null, {
+    ...featuriserDialect(NUCLEO1),
+    chainKinds: ["rna"],
+    secondaryStructure: "(((((..[[[[.))))).....]]]]..",
+    constraints: [{ kind: "contact", token1: { asym: 0, residue: 1 }, token2: { asym: 0, residue: 28 }, weight: -1.0 }],
+  });
+  // RNA C1' 3D template from PDB or mmCIF (full or partial via ranges)
+  const slot = rnaTemplateSlotFromStructure(pdbOrCifText, batch, { chain: "A", ranges: [[1, 16]] });
+  const result = await foldBatch(device, batch, weights, { recycles: 9, steps: 200, templateSlots: [slot] });
+  ```
+- **Deferred (auxiliary only):** `ChemicalMappingHead` (does not affect 3D coordinates or confidence) and unused `atom_template_*` projections.
 
 ## Conversion & 100% Tensor Accounting
 
@@ -24,17 +39,18 @@ Core unconditioned folding supports single-sequence inputs and optional `.a3m` R
 
 | Category | Tensors | Params | Notes |
 |---|---:|---:|---|
-| Mapped to AF3-lineage Haiku records | 4,083 | 368.064 M | Exported as 361 Haiku records (368.134 M incl. block-3 MSA zero-pad & `_1` atom-pair aliases) |
+| Mapped to AF3-lineage Haiku records | 4,446 | 386.924 M | Core (`4,083`) + `ContactMapModule` (`242`) + `RnaTemplateEmbedder` (`121`) → 484 Haiku records (386.993 M incl. block-3 MSA zero-pad & `_1` aliases) |
 | Skipped: `ChemicalMappingHead` | 248 | 12.640 M | Auxiliary 1D/2D reactivity head (does not affect 3D coordinates or confidence) |
-| Skipped: `ContactMapModule` | 242 | 12.581 M | Deferred conditioning module (skipped when no contact map is passed) |
-| Skipped: `RnaTemplateEmbedder` | 130 | 6.314 M | Deferred template module (`empty_returns_zero=True` exact no-op when unconditioned) |
+| Skipped: `template_embedder.linear_no_bias_{1D,2D}*` | 5 | 0.035 M | Optional 1D/2D chemical mapping profile projections (deferred with `ChemicalMappingHead`) |
+| Skipped: `template_embedder.input_s_ln.{weight,bias}` | 2 | 0.001 M | Dead-end `s` LayerNorm (untrained identity; `PairformerBlock` has no `s→z` path and `RnaTemplateEmbedder.forward` discards `s`) |
+| Skipped: `template_embedder.linear_no_bias_contact*` | 2 | 0.0003 M | Disabled by `nucleo.py` (`enable_contact=False`) whenever `contact_map_module` is enabled |
 | Skipped: `input_embedder.atom_template_*` | 4 | 0.067 M | Inert without atom templates |
 | Skipped: `diffusion_module...atom_template_*` | 3 | 0.0004 M | Inert without atom templates (`transformer.py:670-676`) |
 | Skipped: `confidence_head.{lower,upper}_bins` | 2 | 0.0001 M | Constant distogram edges verified against `[3.25..50.75]` step `1.25` |
 | **Unaccounted** | **0** | **0** | **Strict assertion in `convert_nucleo_blob.py` & `test/convert_nucleo_blob_test.py`** |
 | **Total checkpoint** | **4,712** | **399.667 M** | |
 
-**Quantised bundle (`model-nucleo1-int5`, `int5-g32` asymmetric):** **264.4 MiB** (5.31× compression from 1404.3 MiB float32), **8 shards**, max shard **40.5 MiB** (`225` int5-g32 tensors + `136` float32 norms/biases/Fourier = 1.3 MiB).
+**Quantised bundle (`model-nucleo1-cond-int5`, `int5-g32` asymmetric):** **278.0 MiB** (`+13.6 MiB` over core-only `model-nucleo1-int5`; 5.31× compression from 1476.3 MiB float32), **16 shards**, max shard **40.5 MiB** (`293` int5-g32 tensors + `191` float32 norms/biases/Fourier/tiny conditioning input projections = 1.5 MiB).
 
 ## Parity & 10-Recycle Verification (Spark GB10)
 
@@ -77,3 +93,32 @@ WebGPU single-variant `pairHeads` (`hasRnaTm`, scalar $d_0^2$ appended past `cha
 † For `N_msa > 1`, `msaNativeSample` draws a random MSA subset count per recycle (`Uniform[1, N_msa]`) with independent PRNGs; matching all rows gives `z_trunk = 7.47e-7`.
 
 WebGL2 (`--no-webgpu`, `model-nucleo1-int5`, 1 recycle / 20 steps) verified clean on `rna_hairpin_32` (`ptm=0.7329, ptm_rna=0.6077, rigid=1.0056, O3'-P=1.511 Å, 12.0s`) and `rna_protein_complex` (`ptm=0.4695, ptm_rna=0.4572, rigid=1.0047, O3'-P=1.491 Å, 10.9s`).
+
+### Conditioning Parity vs Real PyTorch FP32 (`ContactMapModule` & `RnaTemplateEmbedder`, Spark GB10)
+
+1-recycle seam relRMS vs strict FP32 `nucleo_post_casp.pt` across six cases: `ss_hairpin_32` (dot-bracket SS), `ss_pseudoknot_28` (H-type pseudoknot + negative `-1.0` & zero `0.0` contacts), `tpl_full_32` (32-nt PDB `C1'` template), `tpl_partial_multi_32` (2-slot partial/masked `1..16` & `17..32`), `combined_ss_tpl_32` (SS + signed contacts + `C1'` template), and `uncond_hairpin_32` (exact no-op invariance):
+
+| Case | Arm | `z_after_tpl` | `z_after_cm` | `s_after_cm` | `s_trunk` | `z_trunk` | `dgram` | `plddt` | `|Δptm_rna|` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ss_hairpin_32` | JS CPU (`f32`) | `9.15e-8` | `1.30e-7` | `1.10e-7` | `1.81e-7` | `4.82e-7` | `5.84e-7` | `6.13e-7` | `3.02e-9` |
+| `ss_hairpin_32` | WebGPU (`f32`) | `1.97e-7` | `2.18e-7` | `4.08e-7` | `4.13e-7` | `7.77e-7` | `1.13e-6` | `1.06e-6` | `8.15e-8` |
+| `ss_hairpin_32` | WebGPU (`f16`) | `1.97e-7` | `1.31e-4` | `1.54e-5` | `1.23e-4` | `8.51e-4` | `9.32e-4` | `4.12e-4` | `6.40e-5` |
+| `ss_hairpin_32` | WebGL2 (`f32`) | `1.30e-4` | `8.17e-5` | `2.20e-4` | — | `2.39e-4` | — | `3.48e-4` | `1.00e-4` |
+| `ss_pseudoknot_28` | JS CPU (`f32`) | `8.79e-8` | `1.31e-7` | `1.08e-7` | `1.45e-7` | `4.63e-7` | `9.04e-7` | `3.34e-7` | `6.47e-8` |
+| `ss_pseudoknot_28` | WebGPU (`f32`) | `1.98e-7` | `2.20e-7` | `4.03e-7` | `4.65e-7` | `7.86e-7` | `1.80e-6` | `7.52e-7` | `4.64e-8` |
+| `ss_pseudoknot_28` | WebGL2 (`f32`) | `1.36e-4` | `8.25e-5` | `2.23e-4` | — | `2.38e-4` | — | `3.56e-4` | `8.52e-5` |
+| `tpl_full_32` | JS CPU (`f32`) | `6.65e-6`‡ | — | — | `2.17e-7` | `8.54e-6` | `5.07e-6` | `2.71e-6` | `8.73e-7` |
+| `tpl_full_32` | WebGPU (`f32`) | `6.65e-6`‡ | `8.57e-6` | `4.07e-7` | `4.96e-7` | `8.55e-6` | `5.26e-6` | `3.39e-6` | `9.56e-7` |
+| `tpl_full_32` | WebGL2 (`f32`) | `1.24e-4` | `1.11e-4` | `2.18e-4` | — | `2.18e-4` | — | `3.37e-4` | `9.46e-5` |
+| `tpl_partial_multi_32` | WebGPU (`f32`) | `4.09e-6`‡ | `3.80e-6` | `4.07e-7` | `4.95e-7` | `2.53e-6` | `1.68e-6` | `6.52e-7` | `1.27e-7` |
+| `combined_ss_tpl_32` | JS CPU (`f32`) | `6.65e-6`‡ | `8.23e-6` | `1.12e-7` | `2.14e-7` | `8.75e-6` | `4.94e-6` | `3.99e-6` | `8.64e-7` |
+| `combined_ss_tpl_32` | WebGPU (`f32`) | `6.65e-6`‡ | `8.24e-6` | `4.08e-7` | `3.77e-7` | `8.78e-6` | `4.99e-6` | `5.21e-6` | `9.77e-7` |
+| `combined_ss_tpl_32` | WebGL2 (`f32`) | `1.24e-4` | `1.11e-4` | `2.20e-4` | — | `2.21e-4` | — | `4.59e-4` | `9.42e-5` |
+| `uncond_hairpin_32` | WebGPU (`f32`) | `1.98e-7` | `2.16e-7` | `4.07e-7` | `5.29e-7` | `7.80e-7` | `1.09e-6` | `7.37e-7` | `9.24e-8` |
+
+‡ PyTorch CUDA `torch.cdist` defaults to GEMM expansion (`sqrt(||x||² + ||y||² - 2x·y)`), yielding `0.0078125 Å` cancellation on the `i == j` diagonal vs exact `0.0 Å` Euclidean in JS CPU/WebGPU and CPU PyTorch (`0/1024` distogram bin mismatches).
+
+**10-Recycle INT5-g32 Conditioning Folds (Spark GB10):**
+- **Pseudoknot (`ss_pseudoknot_28`):** `5/5` Stem-1 + `4/4` pseudoknot Stem-2 pairs formed (`ptm_rna = 0.5654`, `pLDDT = 96.71`, `3.94s`).
+- **Bistable 29-nt RNA switch:** Mutually exclusive State A vs State B dot-bracket conditioning drives a `19.68 Å` C1' structural switch (`cond-A` forms `3/7` Stem-A vs `cond-B` `0/7` Stem-A, `7/7` Stem-B).
+- **RNA `C1'` template guidance:** On a 32-nt non-hairpin RNA (`GCGAAACGCAAUGCUUAGCGAAACGCAAUGCU`), supplying the 32-nt hairpin `C1'` template pulls C1' RMSD from `12.662 Å` (unconditioned, `ptm_rna = 0.3928`) down to `4.073 Å` (`ptm_rna = 0.4480`); on `tpl_full_32`, `ptm_rna` rises from `0.5795` → `0.6759` (`pLDDT = 98.25`, `14/14` WC pairs, `3.56s`).

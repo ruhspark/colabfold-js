@@ -32,6 +32,7 @@ const HOST_PAIR_MAX_BYTES = 1024 * 1024 * 1024;
 import { distanceChange, expectedDistances, relativeChange, shouldStopRecycling }
   from "../../shared/af3/feature-convergence.js";
 import { af3ContactClasses } from "../../shared/af3/featurise/contact-classes.js";
+import { hasContactMap } from "../../shared/af3/featurise/constraints.js";
 import { perAtomConditioning } from "../../cpu/af3/diffusion/atom-conditioning.js";
 import { atomCrossAttentionEncoder, targetFeatures } from "../../cpu/af3/diffusion/atom-encoder.js";
 import { Af3AtomEncoderGpu } from "./diffusion/atom-encoder.js";
@@ -479,7 +480,7 @@ export async function warmTrunkPipelines(device, store, tokens, options = {}) {
   // (its four f32 pins, four slots), `compileOnly`. Trunk warms only: a root
   // names another stack.
   const dialect = af3Dialect(store);
-  const template = root === undefined && dialect.noTemplateEmbedder !== true
+  const template = root === undefined && dialect.rnaTemplateEmbedder !== true
     ? templateWeights(store, dialect, { shapesOnly: true }).then((weights) =>
       weights === null ? undefined : new Af3TemplateEmbedderGpu(device, {
         stagedPrecision: "f32", weightPrecision: "f32", accumulatePrecision: "f32",
@@ -546,8 +547,11 @@ export async function foldBatch(device, batch, weights, options = {}) {
 
 async function foldHolding(device, batch, weights, options, held) {
   const dialect = weights.trunk?.dialect;
-  if (dialect?.noTemplateEmbedder === true && (options.templateSlots?.length ?? 0) > 0) {
+  if ((weights.trunk?.template === null || weights.trunk?.template === undefined) && (options.templateSlots?.length ?? 0) > 0) {
     throw new Error("this model bundle has no template embedder and cannot accept templates");
+  }
+  if ((weights.trunk?.contactMap === null || weights.trunk?.contactMap === undefined) && hasContactMap(batch)) {
+    throw new Error("this model bundle has no contact_map_module and cannot accept secondary structure or contact constraints");
   }
   const steps = options.steps ?? dialect?.defaultSteps ?? 200;
   // 🔴 A LARGE FOLD GIVES ITS WEIGHTS BACK, WHATEVER THE DEVICE'S PRIOR SAYS.
@@ -1057,6 +1061,9 @@ async function foldHolding(device, batch, weights, options, held) {
       // ...and boltz2's pocket and contact constraints (shared/af3/featurise/constraints.js), when the job has any
       ...(batch.contactConditioning === undefined ? {}
         : { contactConditioning: batch.contactConditioning, contactThreshold: batch.contactThreshold }),
+      // ...and nucleo1's ContactMapModule conditioning
+      ...(batch.contactMap === undefined ? {}
+        : { contactMap: batch.contactMap, contactMapMask: batch.contactMapMask }),
       // ...and the chain ids, which the template embedder masks its geometry
       // by. See the note at its call site in trunk.js.
       asymId: batch.asymId,

@@ -16,7 +16,20 @@ import { createConfidenceShaders } from "../webgpu/af3/confidence/confidence.js"
 import { featuriseProtein } from "../shared/af3/featurise/featurise.js";
 import { af3BatchFromA3m } from "../shared/af3/featurise/batch.js";
 import { applyNucleoMsa, applyProtenixMsa } from "../shared/af3/featurise/family-msa.js";
-import { templateWeights } from "../shared/af3/weights/weights.js";
+import { contactMapWeights, templateWeights } from "../shared/af3/weights/weights.js";
+import {
+  applyConstraints, hasContactMap, packContactMapPairs, parseDotBracket,
+} from "../shared/af3/featurise/constraints.js";
+import {
+  MAX_RNA_TEMPLATE_SLOTS, RNA_TEMPLATE_BINS, normalizeRnaTemplateSlots, packRnaTemplateSlot,
+  rnaTemplateSlotFromStructure,
+} from "../shared/af3/featurise/rna-template.js";
+import { rnaTemplateEmbedding } from "../cpu/af3/trunk/template.js";
+import { contactMapModule } from "../cpu/af3/trunk/contact-map.js";
+import { runTrunk } from "../cpu/af3/trunk/trunk.js";
+import { foldBatchWebGl2 } from "../webgl/af3/model/fold-batch.js";
+import { MODEL_BUNDLES } from "../shared/bundles/manifests/index.js";
+import { MANIFEST as NUCLEO1_MANIFEST } from "../shared/bundles/manifests/nucleo1.js";
 import {
   af3TmScores, chainTmInfo, interfaceTmTerm, tmPerBinFor, tmScoreD0, tmScoreRnaD0, tmTermsFromLogits,
 } from "../shared/heads/tm-score.js";
@@ -56,7 +69,13 @@ describe("nucleo1 dialect and aliases", () => {
     assert.equal(NUCLEO1.rnaPtm, true);
     assert.equal(NUCLEO1.defaultRecycles, 9);
     assert.equal(NUCLEO1.defaultSteps, 200);
-    assert.equal(NUCLEO1.noTemplateEmbedder, true);
+    assert.equal("noTemplateEmbedder" in NUCLEO1, false);
+    assert.equal(NUCLEO1.rnaTemplateEmbedder, true);
+    assert.equal(NUCLEO1.contactMapModule, true);
+    assert.equal(MODEL_BUNDLES.nucleo1.directory, "./model-nucleo1-cond-int5/");
+    assert.equal(MODEL_BUNDLES.nucleo1.release, "nucleo1-cond-int5");
+    assert.equal(Object.keys(NUCLEO1_MANIFEST.tensors).length, 484);
+    assert.equal(NUCLEO1.constraintFamily, "nucleo");
     assert.equal(NUCLEO1.fusedTemplateEmbedder, false);
     assert.equal(NUCLEO1.fusedTemplateLayout, null);
     assert.equal(NUCLEO1.emptyTemplateAatype, null);
@@ -333,33 +352,427 @@ describe("US-align RNA d0 and ptm_rna (parity with Nucleo tests/test_ptm_rna.py)
   });
 });
 
-describe("template-free bundle loader and template refusal", () => {
-  it("returns null for template-free bundles under NUCLEO1 and throws on dialect/bundle mismatch", async () => {
+describe("conditioning bundle loader, backward compatibility, and refusal", () => {
+  it("loads RnaTemplateEmbedder and ContactMapModule from full nucleo1 manifest and stays compatible with core-only bundles", async () => {
     const emptyStore = { manifest: { tensors: {} } };
     const fusedStore = { manifest: { tensors: { "diffuser/evoformer/template_embedding/a_proj/weights": { shape: [108, 64] } } } };
+    const fullStore = {
+      manifest: NUCLEO1_MANIFEST,
+      shape: (name) => NUCLEO1_MANIFEST.tensors[name].shape,
+    };
 
+    // Older PR #1 core-only nucleo1 bundle (no conditioning tensors) returns null cleanly
     assert.equal(await templateWeights(emptyStore, NUCLEO1, { shapesOnly: true }), null);
+    assert.equal(await contactMapWeights(emptyStore, NUCLEO1, { shapesOnly: true }), null);
+
+    // Full PR #2 nucleo1 manifest loads both modules with exact shapes
+    const rnaTpl = await templateWeights(fullStore, NUCLEO1, { shapesOnly: true });
+    assert.equal(rnaTpl.rnaTemplate, true);
+    assert.equal(rnaTpl.channels, 128);
+    assert.equal(rnaTpl.targetFeatWidth, 447);
+    assert.equal(rnaTpl.distanceBins, 39);
+    assert.equal(rnaTpl.blocks.length, 2);
+
+    const cm = await contactMapWeights(fullStore, NUCLEO1, { shapesOnly: true });
+    assert.equal(cm.pairChannels, 128);
+    assert.equal(cm.singleChannels, 384);
+    assert.equal(cm.targetFeatWidth, 447);
+    assert.equal(cm.contactFeatures, 5);
+    assert.equal(cm.blocks.length, 4);
+
+    // Dialect/bundle mismatches still fail loudly
     await assert.rejects(
       () => templateWeights(emptyStore, PROTENIX2, { shapesOnly: true }),
       /carries no template embedder/,
     );
     await assert.rejects(
       () => templateWeights(fusedStore, NUCLEO1, { shapesOnly: true }),
-      /carries a template embedder and its dialect says noTemplateEmbedder/,
+      /does not match/,
+    );
+    await assert.rejects(
+      () => templateWeights(fullStore, PROTENIX2, { shapesOnly: true }),
+      /rnaTemplateEmbedder/,
+    );
+    await assert.rejects(
+      () => contactMapWeights(fullStore, PROTENIX2, { shapesOnly: true }),
+      /contactMapModule/,
     );
   });
 
-  it("refuses user-supplied templates in foldAf3 when dialect declares noTemplateEmbedder", async () => {
+  it("refuses user-supplied templates or secondary structure in foldAf3, CPU runTrunk, and WebGL2 foldBatchWebGl2 when bundle lacks conditioning weights", async () => {
     await assert.rejects(
       () => foldAf3({
         sequence: "GGGAAACCC",
         chainKinds: ["rna"],
         templates: [{ text: "ATOM ...", chain: 0 }],
-        weights: { trunk: { dialect: NUCLEO1 } },
+        weights: { trunk: { dialect: NUCLEO1, template: null } },
         onStatus: () => {},
         onProgress: () => {},
       }),
       /has no template embedder/,
+    );
+    await assert.rejects(
+      () => foldAf3({
+        sequence: "GGGAAACCC",
+        chainKinds: ["rna"],
+        secondaryStructure: "(((...)))",
+        weights: { trunk: { dialect: NUCLEO1, template: null, contactMap: null } },
+        onStatus: () => {},
+        onProgress: () => {},
+      }),
+      /has no contact_map_module/,
+    );
+    // CPU runTrunk refuses conditioning on a core-only weight store (template: null / contactMap: null)
+    const { batch: ssBatch } = af3BatchFromA3m("GGGAAACCC", null, {
+      ...featuriserDialect(NUCLEO1), chainKinds: ["rna"], secondaryStructure: "(((...)))",
+    });
+    const fakeSlot = { coords: new Float32Array(ssBatch.tokens * 3), mask: new Float32Array(ssBatch.tokens).fill(1) };
+    assert.throws(
+      () => runTrunk({ ...ssBatch, templateSlots: [fakeSlot] }, { template: null, contactMap: null }, NUCLEO1),
+      /has no template embedder/,
+    );
+    assert.throws(
+      () => runTrunk(ssBatch, { template: null, contactMap: null }, NUCLEO1),
+      /has no contact_map_module/,
+    );
+    // WebGL2 foldBatchWebGl2 refuses conditioning on a core-only weight store before touching GL
+    await assert.rejects(
+      () => foldBatchWebGl2(ssBatch, { trunk: { dialect: NUCLEO1, template: null, contactMap: null } },
+        { steps: 1, templateSlots: [fakeSlot] }),
+      /has no template embedder/,
+    );
+    await assert.rejects(
+      () => foldBatchWebGl2(ssBatch, { trunk: { dialect: NUCLEO1, template: null, contactMap: null } }, { steps: 1 }),
+      /has no contact_map_module/,
+    );
+    // Nucleo refuses > MAX_RNA_TEMPLATE_SLOTS templates upfront in foldAf3
+    await assert.rejects(
+      () => foldAf3({
+        sequence: "GGGAAACCC",
+        chainKinds: ["rna"],
+        templates: Array.from({ length: MAX_RNA_TEMPLATE_SLOTS + 1 }, () => ({ text: "ATOM ...", chain: 0 })),
+        weights: { trunk: { dialect: NUCLEO1, template: { rnaTemplate: true }, contactMap: {} } },
+        onStatus: () => {},
+        onProgress: () => {},
+      }),
+      /at most 4 RNA template slots/,
+    );
+  });
+});
+
+describe("ContactMapModule dot-bracket parser and constraints (nucleo1)", () => {
+  it("parses standard brackets, crossing pseudoknots (([)] [] {} <> Aa Bb), whitespace, and unambiguous : / & separators", () => {
+    // Minimal crossing pseudoknot ([)]
+    assert.deepEqual(parseDotBracket("([)]", [4]), [
+      [{ chain: 0, index: 0 }, { chain: 0, index: 2 }],
+      [{ chain: 0, index: 1 }, { chain: 0, index: 3 }],
+    ]);
+
+    const pk = parseDotBracket("((..[[..))..]]", [14]);
+    assert.deepEqual(pk, [
+      [{ chain: 0, index: 1 }, { chain: 0, index: 8 }],
+      [{ chain: 0, index: 0 }, { chain: 0, index: 9 }],
+      [{ chain: 0, index: 5 }, { chain: 0, index: 12 }],
+      [{ chain: 0, index: 4 }, { chain: 0, index: 13 }],
+    ]);
+
+    // Whitespace / newlines stripped cleanly
+    assert.deepEqual(parseDotBracket(" ((.. \n ..)) \t", [8]), parseDotBracket("((....))", [8]));
+
+    const letters = parseDotBracket("AA.{.<.aa.}.>.", [14]);
+    assert.equal(letters.length, 4);
+
+    // Inter-chain duplex via ":" and "&"
+    const duplexColon = parseDotBracket("((((:))))", [4, 4]);
+    const duplexAmp = parseDotBracket("((((&))))", [4, 4]);
+    assert.deepEqual(duplexColon, duplexAmp);
+    assert.deepEqual(duplexColon, [
+      [{ chain: 0, index: 3 }, { chain: 1, index: 0 }],
+      [{ chain: 0, index: 2 }, { chain: 1, index: 1 }],
+      [{ chain: 0, index: 1 }, { chain: 1, index: 2 }],
+      [{ chain: 0, index: 0 }, { chain: 1, index: 3 }],
+    ]);
+
+    // Chain map form
+    const mapPairs = parseDotBracket({ A: "((..))", B: "((..))" }, [6, 6]);
+    assert.equal(mapPairs.length, 4);
+  });
+
+  it("rejects malformed dot-bracket strings and ambiguous ':' loudly", () => {
+    assert.throws(() => parseDotBracket("((..)", [5]), /unclosed/);
+    assert.throws(() => parseDotBracket("((..)))", [7]), /unbalanced/);
+    assert.throws(() => parseDotBracket("((..])", [6]), /unbalanced/);
+    assert.throws(() => parseDotBracket("((..))", [8]), /6 characters for 8 residues/);
+    assert.throws(() => parseDotBracket("((?!))", [6]), /unknown character/);
+    // ':' is unambiguously a chain separator only (never an unpaired symbol):
+    // 1) Single-chain ':' is rejected as unknown character
+    assert.throws(() => parseDotBracket("((..:..))", [9]), /unknown character ":"/);
+    // 2) Off-by-one multi-chain ':' (length 21 === 10 + 11) must NOT shift chain 2 silently
+    assert.throws(() => parseDotBracket("(((((....):(((((.....", [10, 11]), /chain 1: 10 characters for 11 residues/);
+    // 3) Mixed ':' and '&' splits on both separators and rejects segment count mismatch
+    assert.throws(() => parseDotBracket("((..:..))&....", [9, 4]), /3 chain segment\(s\) for 2 polymer chains/);
+  });
+
+  it("treats empty and whitespace-only secondaryStructure as absent on both Nucleo and non-Nucleo models", () => {
+    for (const empty of ["", "   \n\t ", ["", "  "], { A: "  " }]) {
+      const { batch: pxBatch } = af3BatchFromA3m("GGCC", null, {
+        ...featuriserDialect(PROTENIX2), chainKinds: ["rna"], secondaryStructure: empty,
+      });
+      assert.equal(hasContactMap(pxBatch), false);
+      const { batch: nucBatch } = af3BatchFromA3m("GGCC", null, {
+        ...featuriserDialect(NUCLEO1), chainKinds: ["rna"], secondaryStructure: empty,
+      });
+      assert.equal(hasContactMap(nucBatch), false);
+    }
+  });
+
+  it("validates contactMatrix finiteness, symmetry, diagonal, self-contact, and integer asym", () => {
+    const baseOpts = { ...featuriserDialect(NUCLEO1), chainKinds: ["rna"] };
+    const n = 4;
+    // Upper-triangle contactMatrix is mirrored symmetrically
+    const cmTri = new Float32Array(n * n);
+    const maskTri = new Float32Array(n * n);
+    cmTri[0 * n + 3] = -1.0;
+    maskTri[0 * n + 3] = 1;
+    const { batch: mirrored } = af3BatchFromA3m("GGCC", null, {
+      ...baseOpts,
+      constraints: [{ kind: "contactMatrix", contactMap: cmTri, contactMapMask: maskTri }],
+    });
+    assert.equal(mirrored.contactMap[0 * n + 3], -1.0);
+    assert.equal(mirrored.contactMap[3 * n + 0], -1.0);
+    assert.equal(mirrored.contactMapMask[3 * n + 0], 1);
+
+    // NaN in contactMatrix value or mask throws
+    const cmNan = new Float32Array(n * n);
+    const maskOk = new Float32Array(n * n);
+    cmNan[0 * n + 3] = Number.NaN;
+    maskOk[0 * n + 3] = 1;
+    assert.throws(
+      () => af3BatchFromA3m("GGCC", null, {
+        ...baseOpts, constraints: [{ kind: "contactMatrix", contactMap: cmNan, contactMapMask: maskOk }],
+      }),
+      /non-finite/,
+    );
+    const maskNan = new Float32Array(n * n);
+    maskNan[1] = Number.NaN;
+    assert.throws(
+      () => af3BatchFromA3m("GGCC", null, {
+        ...baseOpts, constraints: [{ kind: "contactMatrix", contactMap: new Float32Array(n * n), contactMapMask: maskNan }],
+      }),
+      /non-finite/,
+    );
+    assert.throws(() => packContactMapPairs(cmNan, maskOk, n), /non-finite/);
+
+    // Conflicting asymmetric contactMatrix throws
+    const cmAsym = new Float32Array(n * n);
+    const maskAsym = new Float32Array(n * n);
+    cmAsym[0 * n + 3] = 1.0;
+    cmAsym[3 * n + 0] = -1.0;
+    maskAsym[0 * n + 3] = 1;
+    maskAsym[3 * n + 0] = 1;
+    assert.throws(
+      () => af3BatchFromA3m("GGCC", null, {
+        ...baseOpts, constraints: [{ kind: "contactMatrix", contactMap: cmAsym, contactMapMask: maskAsym }],
+      }),
+      /asymmetric/,
+    );
+
+    // Diagonal contactMatrix entry throws
+    const cmDiag = new Float32Array(n * n);
+    const maskDiag = new Float32Array(n * n);
+    cmDiag[0] = 1.0;
+    maskDiag[0] = 1;
+    assert.throws(
+      () => af3BatchFromA3m("GGCC", null, {
+        ...baseOpts, constraints: [{ kind: "contactMatrix", contactMap: cmDiag, contactMapMask: maskDiag }],
+      }),
+      /diagonal/,
+    );
+
+    // Self-contact i === j throws
+    assert.throws(
+      () => af3BatchFromA3m("GGCC", null, {
+        ...baseOpts,
+        constraints: [{ kind: "contact", token1: { asym: 0, residue: 2 }, token2: { asym: 0, residue: 2 }, weight: 1.0 }],
+      }),
+      /self-contact/,
+    );
+
+    // Non-integer asym throws for both secondaryStructure and contact
+    assert.throws(
+      () => af3BatchFromA3m("GGCC", null, {
+        ...baseOpts,
+        constraints: [{ kind: "secondaryStructure", asym: 0.5, dotBracket: "(..)" }],
+      }),
+      /must be an integer/,
+    );
+    assert.throws(
+      () => af3BatchFromA3m("GGCC", null, {
+        ...baseOpts,
+        constraints: [{ kind: "contact", token1: { asym: 0.5, residue: 1 }, token2: { asym: 0, residue: 2 }, weight: 1.0 }],
+      }),
+      /non-negative integer/,
+    );
+  });
+
+  it("applies secondaryStructure and signed contacts to nucleo1 batches and refuses non-Nucleo models", () => {
+    const { batch } = af3BatchFromA3m("GGCGAAAACGCC", null, {
+      ...featuriserDialect(NUCLEO1),
+      chainKinds: ["rna"],
+      secondaryStructure: "((((....))))",
+      constraints: [
+        { kind: "contact", token1: { asym: 0, residue: 1 }, token2: { asym: 0, residue: 6 }, weight: -1.0 },
+        { kind: "contact", token1: { asym: 0, residue: 2 }, token2: { asym: 0, residue: 7 }, weight: 0.0 },
+      ],
+    });
+    assert.equal(hasContactMap(batch), true);
+    const n = batch.tokens;
+    // Canonical base pairs symmetric +1.0
+    assert.equal(batch.contactMap[0 * n + 11], 1.0);
+    assert.equal(batch.contactMap[11 * n + 0], 1.0);
+    assert.equal(batch.contactMapMask[0 * n + 11], 1);
+    // Negative far-apart pair
+    assert.equal(batch.contactMap[0 * n + 5], -1.0);
+    assert.equal(batch.contactMapMask[0 * n + 5], 1);
+    // Known in-between (0.0 with mask=1)
+    assert.equal(batch.contactMap[1 * n + 6], 0.0);
+    assert.equal(batch.contactMapMask[1 * n + 6], 1);
+    // Unknown pair stays 0/0
+    assert.equal(batch.contactMapMask[0 * n + 1], 0);
+
+    const packed = packContactMapPairs(batch.contactMap, batch.contactMapMask, n);
+    assert.equal(packed.length, n * n * 2);
+    assert.equal(packed[(0 * n + 5) * 2], -1.0);
+    assert.equal(packed[(0 * n + 5) * 2 + 1], 1.0);
+
+    // Non-Nucleo model refuses secondaryStructure
+    assert.throws(
+      () => af3BatchFromA3m("GGCGAAAACGCC", null, {
+        ...featuriserDialect(PROTENIX2),
+        chainKinds: ["rna"],
+        secondaryStructure: "((((....))))",
+      }),
+      /not trained/,
+    );
+    // Unpaired-only dot-bracket leaves contactMap inactive (exact no-op)
+    const { batch: unpaired } = af3BatchFromA3m("GGGG", null, {
+      ...featuriserDialect(NUCLEO1),
+      chainKinds: ["rna"],
+      secondaryStructure: "....",
+    });
+    assert.equal(hasContactMap(unpaired), false);
+    assert.equal(contactMapModule(unpaired, null, NUCLEO1), null);
+  });
+});
+
+describe("RnaTemplateEmbedder C1' featurisation and strict binning (nucleo1)", () => {
+  const MINI_PDB = [
+    "ATOM      1  C1'   G A   1       0.000   0.000   0.000  1.00 90.00           C",
+    "ATOM      2  C1'   C A   2       3.250   0.000   0.000  1.00 90.00           C",
+    "ATOM      3  C1'   A A   3       4.500   0.000   0.000  1.00 90.00           C",
+    "ATOM      4  C1'   U A   4       5.000   0.000   0.000  1.00 90.00           C",
+    "ATOM      5  C1'   G A   5      52.000   0.000   0.000  1.00 90.00           C",
+  ].join("\n");
+
+  const MINI_CIF = [
+    "data_mini",
+    "loop_",
+    "_atom_site.group_PDB",
+    "_atom_site.auth_atom_id",
+    "_atom_site.auth_comp_id",
+    "_atom_site.auth_asym_id",
+    "_atom_site.auth_seq_id",
+    "_atom_site.Cartn_x",
+    "_atom_site.Cartn_y",
+    "_atom_site.Cartn_z",
+    "_atom_site.occupancy",
+    "ATOM \"C1'\" G A 1 0.0 0.0 0.0 1.0",
+    "ATOM \"C1'\" C A 2 3.25 0.0 0.0 1.0",
+    "ATOM \"C1'\" A A 3 4.5 0.0 0.0 1.0",
+    "ATOM \"C1'\" U A 4 5.0 0.0 0.0 1.0",
+    "ATOM \"C1'\" G A 5 52.0 0.0 0.0 1.0",
+  ].join("\n");
+
+  it("extracts identical C1' slots from PDB and mmCIF, supports partial ranges, and enforces strict open-interval bins", () => {
+    const { batch } = af3BatchFromA3m("GCAUG", null, { ...featuriserDialect(NUCLEO1), chainKinds: ["rna"] });
+    const slotPdb = rnaTemplateSlotFromStructure(MINI_PDB, batch, { chain: "A" });
+    const slotCif = rnaTemplateSlotFromStructure(MINI_CIF, batch, { chain: "A" });
+    assert.equal(slotPdb.covered, 5);
+    assert.deepEqual(Array.from(slotPdb.coords), Array.from(slotCif.coords));
+    assert.deepEqual(Array.from(slotPdb.mask), [1, 1, 1, 1, 1]);
+
+    // Partial/masked slot via ranges
+    const partial = rnaTemplateSlotFromStructure(MINI_PDB, batch, { chain: "A", ranges: [[1, 3]] });
+    assert.equal(partial.covered, 3);
+    assert.deepEqual(Array.from(partial.mask), [1, 1, 1, 0, 0]);
+
+    // Strict open-interval binning: (lower, upper) with lower=3.25+1.25*b, upper=4.50+1.25*b
+    const packed = packRnaTemplateSlot(slotPdb, 5);
+    const pairBin = (i, j) => packed[(i * 5 + j) * 2];
+    const pairDist = (i, j) => packed[(i * 5 + j) * 2 + 1];
+    // Diagonal 0.0 -> bin 0 (no bin)
+    assert.equal(pairBin(0, 0), 0);
+    assert.equal(pairDist(0, 0), 0);
+    // Exact lower edge 3.25 -> bin 0 (strict >)
+    assert.equal(pairBin(0, 1), 0);
+    assert.ok(Math.abs(pairDist(0, 1) - 3.25) < 1e-6);
+    // Exact boundary 4.50 -> bin 0 (neither < 4.50 nor > 4.50!)
+    assert.equal(pairBin(0, 2), 0);
+    // Interior 5.00 lies in bin 1: (4.50, 5.75) -> binPlusOne = 2
+    assert.equal(pairBin(0, 3), 2);
+    // Exact upper end 52.00 -> bin 0 (strict < 52.0)
+    assert.equal(pairBin(0, 4), 0);
+    // Interior 52.0 - 5.0 = 47.0 -> bin floor((47 - 3.25)/1.25) = 35: (47.0 is exact lower edge 3.25+1.25*35=47.0 -> 0!)
+    assert.equal(pairBin(3, 4), 0);
+    // 52.0 - 3.25 = 48.75 -> (48.25? 3.25+1.25*36=48.25, upper=49.50 -> bin 36 -> binPlusOne = 37)
+    assert.equal(pairBin(1, 4), 37);
+    assert.equal(RNA_TEMPLATE_BINS, 39);
+
+    // Empty slots -> exact no-op; empty all-masked slots dropped by normalizeRnaTemplateSlots
+    assert.equal(rnaTemplateEmbedding({ tokens: 5, slots: [] }, null, NUCLEO1), null);
+    const emptySlot = rnaTemplateSlotFromStructure(MINI_PDB, batch, { chain: "Z", allowEmpty: true });
+    assert.equal(emptySlot.covered, 0);
+    assert.deepEqual(normalizeRnaTemplateSlots([emptySlot], 5), []);
+    assert.equal(normalizeRnaTemplateSlots([slotPdb, emptySlot], 5).length, 1);
+
+    // Flat plain-object residueMap works identically to Map; unmatched non-empty residueMap throws
+    const flatObj = rnaTemplateSlotFromStructure(MINI_PDB, batch, { chain: "A", residueMap: { 1: 5, 2: 4 } });
+    const flatMap = rnaTemplateSlotFromStructure(MINI_PDB, batch, { chain: "A", residueMap: new Map([[1, 5], [2, 4]]) });
+    assert.equal(flatObj.covered, 2);
+    assert.deepEqual(Array.from(flatObj.coords), Array.from(flatMap.coords));
+    assert.deepEqual(Array.from(flatObj.mask), [1, 1, 0, 0, 0]);
+    assert.equal(flatObj.coords[0], 52.0);
+    assert.equal(flatObj.coords[3], 5.0);
+    assert.throws(
+      () => rnaTemplateSlotFromStructure(MINI_PDB, batch, { chain: "A", residueMap: { 99: 100 } }),
+      /residueMap matched 0 tokens/,
+    );
+    assert.throws(
+      () => rnaTemplateSlotFromStructure(MINI_PDB, batch, { chain: "A", residueMap: { Z: { 1: 1 } } }),
+      /residueMap matched 0 tokens/,
+    );
+
+    // Legacy C1* atom name accepted in both PDB and mmCIF
+    const legacyPdb = MINI_PDB.replaceAll("C1'", "C1*");
+    const legacyCif = MINI_CIF.replaceAll("C1'", "C1*");
+    const slotLegacyPdb = rnaTemplateSlotFromStructure(legacyPdb, batch, { chain: "A" });
+    const slotLegacyCif = rnaTemplateSlotFromStructure(legacyCif, batch, { chain: "A" });
+    assert.equal(slotLegacyPdb.covered, 5);
+    assert.deepEqual(Array.from(slotLegacyPdb.coords), Array.from(slotPdb.coords));
+    assert.deepEqual(Array.from(slotLegacyCif.coords), Array.from(slotPdb.coords));
+
+    // Refuses 0-mapped template, malformed slot shapes, non-finite coords/mask, and > MAX_RNA_TEMPLATE_SLOTS
+    assert.throws(() => rnaTemplateSlotFromStructure(MINI_PDB, batch, { chain: "Z" }), /mapped 0 tokens/);
+    assert.throws(() => normalizeRnaTemplateSlots([{ coords: new Float32Array(3), mask: new Float32Array(5) }], 5), /coords length/);
+    const nanCoords = Float32Array.from(slotPdb.coords);
+    nanCoords[0] = Number.NaN;
+    assert.throws(() => normalizeRnaTemplateSlots([{ coords: nanCoords, mask: slotPdb.mask }], 5), /non-finite/);
+    const nanMask = Float32Array.from(slotPdb.mask);
+    nanMask[2] = Number.NaN;
+    assert.throws(() => normalizeRnaTemplateSlots([{ coords: slotPdb.coords, mask: nanMask }], 5), /non-finite/);
+    assert.throws(
+      () => normalizeRnaTemplateSlots(Array.from({ length: MAX_RNA_TEMPLATE_SLOTS + 1 }, () => slotPdb), 5),
+      /at most 4 RNA template slots/,
     );
   });
 });

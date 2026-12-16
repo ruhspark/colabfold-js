@@ -18,6 +18,9 @@ import { embed } from "./embedder.js";
 import { msaBlock } from "./msa.js";
 import { pairformerBlock } from "./pairformer.js";
 import { linear } from "./pairformer.js";
+import { rnaTemplateEmbedding } from "./template.js";
+import { contactMapModule } from "./contact-map.js";
+import { hasContactMap } from "../../../shared/af3/featurise/constraints.js";
 import { af3ContactBins } from "../../../shared/af3/featurise/contact-classes.js";
 
 const FIRST_BREAK = 2.3125;
@@ -97,10 +100,29 @@ export function distogramHead(pair, pairMask, tokens, pairChannels, weights,
  */
 export function runTrunk(input, weights, dialect, onBlock) {
   const { tokens, pairMask, seqMask, msaMask, sequences } = input;
+  const hasRnaTemplates = (input.templateSlots?.length ?? 0) > 0;
+  if (hasRnaTemplates && (weights.template === null || weights.template === undefined)) {
+    throw new Error("this model bundle has no template embedder and cannot accept template slots");
+  }
+  if (hasContactMap(input) && (weights.contactMap === null || weights.contactMap === undefined)) {
+    throw new Error("this model bundle has no contact_map_module and cannot accept secondary structure or contact constraints");
+  }
   const embedded = embed(input, weights.embedder);
 
+  let pairAfterTemplate = embedded.pair;
+  if (weights.template?.rnaTemplate === true) {
+    const tplDelta = rnaTemplateEmbedding(
+      { tokens, pair: embedded.pair, pairMask, targetFeat: input.targetFeat, templateSlots: input.templateSlots },
+      weights.template, dialect);
+    if (tplDelta !== null) {
+      pairAfterTemplate = Float32Array.from(embedded.pair);
+      for (let i = 0; i < pairAfterTemplate.length; i += 1) pairAfterTemplate[i] += tplDelta[i];
+    }
+    if (onBlock) onBlock("template", 0, { pair: pairAfterTemplate, single: embedded.single });
+  }
+
   let msaState = {
-    msa: embedded.msa, pair: embedded.pair, msaMask, pairMask, sequences, tokens,
+    msa: embedded.msa, pair: pairAfterTemplate, msaMask, pairMask, sequences, tokens,
   };
   for (let index = 0; index < weights.msaBlocks.length; index += 1) {
     const next = msaBlock(msaState, weights.msaBlocks[index], dialect);
@@ -115,12 +137,30 @@ export function runTrunk(input, weights, dialect, onBlock) {
   if (dialect?.msaDoubleAddPair === true) {
     afterMsa = Float32Array.from(afterMsa);
     for (let index = 0; index < afterMsa.length; index += 1) {
-      afterMsa[index] += embedded.pair[index];
+      afterMsa[index] += pairAfterTemplate[index];
     }
   }
 
+  let singleAfterMsa = embedded.single;
+  if (hasContactMap(input)) {
+    if (weights.contactMap === null || weights.contactMap === undefined) {
+      throw new Error("this model bundle has no contact_map_module and cannot accept secondary structure or contact constraints");
+    }
+    const cmOut = contactMapModule({
+      tokens, pair: afterMsa, single: singleAfterMsa, targetFeat: input.targetFeat,
+      contactMap: input.contactMap, contactMapMask: input.contactMapMask, pairMask, seqMask,
+    }, weights.contactMap, dialect);
+    if (cmOut !== null) {
+      afterMsa = Float32Array.from(afterMsa);
+      for (let i = 0; i < afterMsa.length; i += 1) afterMsa[i] += cmOut.dz[i];
+      singleAfterMsa = Float32Array.from(singleAfterMsa);
+      for (let i = 0; i < singleAfterMsa.length; i += 1) singleAfterMsa[i] += cmOut.ds[i];
+    }
+    if (onBlock) onBlock("contact", 0, { pair: afterMsa, single: singleAfterMsa });
+  }
+
   let state = {
-    pair: afterMsa, single: embedded.single, pairMask, seqMask, tokens,
+    pair: afterMsa, single: singleAfterMsa, pairMask, seqMask, tokens,
   };
   for (let index = 0; index < weights.pairformerBlocks.length; index += 1) {
     const next = pairformerBlock(state, weights.pairformerBlocks[index], dialect);

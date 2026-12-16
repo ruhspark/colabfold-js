@@ -27,6 +27,7 @@ import { af3TmScores, chainTmInfo, tmPerBinFor, tmScoreD0, tmScoreRnaD0, tmTerms
   from "../../../shared/heads/tm-score.js";
 import { errorBinCentres, MAX_ERROR_BIN, NUM_BINS } from "../confidence/confidence.js";
 import { backboneGeometry } from "../../../webgpu/af3/fold.js";
+import { hasContactMap } from "../../../shared/af3/featurise/constraints.js";
 
 /** Whether this browser can run the WebGL2 fold: WebGL2 that renders to float textures. */
 /**
@@ -263,8 +264,11 @@ export async function foldBatchWebGl2(batch, weights, options) {
   if (dialect.structuralTokens === true) {
     throw new Error("this model re-tokenises after the trunk (OpenDDE), which the WebGL2 fold has not ported");
   }
-  if (dialect.noTemplateEmbedder === true && (options.templateSlots?.length ?? 0) > 0) {
+  if ((weights.trunk?.template === null || weights.trunk?.template === undefined) && (options.templateSlots?.length ?? 0) > 0) {
     throw new Error("this model bundle has no template embedder and cannot accept templates");
+  }
+  if ((weights.trunk?.contactMap === null || weights.trunk?.contactMap === undefined) && hasContactMap(batch)) {
+    throw new Error("this model bundle has no contact_map_module and cannot accept secondary structure or contact constraints");
   }
   for (const key of ["reuse", "steer", "motif", "start"]) {
     if (options[key] !== undefined) throw new Error(`the WebGL2 fold does not take \`${key}\``);

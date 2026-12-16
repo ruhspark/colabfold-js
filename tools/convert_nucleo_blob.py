@@ -76,12 +76,16 @@ ELEM_SHIFT_128 = np.maximum(0, np.arange(128, dtype=np.int64) - 1)
 
 # Explicit non-core skip table: (regex, reason)
 SKIP_RULES: tuple[tuple[str, str], ...] = (
-    (r"^template_embedder\.", "Deferred RnaTemplateEmbedder (empty_returns_zero=True no-op when unconditioned)"),
-    (r"^contact_map_module\.", "Deferred ContactMapModule (skipped when no contact map is passed)"),
     (r"^chemical_mapping_head\.", "Optional ChemicalMappingHead (does not affect 3D coordinates or confidence)"),
     (r"^input_embedder\.atom_template_", "Unused atom-template input injection (inert when atom templates absent)"),
     (r"^diffusion_module\.atom_attention_encoder\.atom_template_",
      "Unused diffusion atom-template pair injection (transformer.py:670-676,789-807; inert without atom templates)"),
+    (r"^template_embedder\.input_s_ln\.(weight|bias)$",
+     "Unused dead-end s LayerNorm in RnaTemplateEmbedder (untrained identity; PairformerBlock has no s->z path and RnaTemplateEmbedder.forward discards s)"),
+    (r"^template_embedder\.linear_no_bias_(1D_i|1D_j|2D|2D_binned|2D_mask)\.weight$",
+     "Optional 1D/2D chemical mapping profile projections in RnaTemplateEmbedder (deferred with ChemicalMappingHead)"),
+    (r"^template_embedder\.linear_no_bias_contact(_mask)?\.weight$",
+     "Disabled template_embedder contact projections (nucleo.py forces enable_contact=False when contact_map_module is enabled)"),
     (r"^confidence_head\.(lower_bins|upper_bins)$",
      "Constant distogram bin edges (verified numerically against [3.25..50.75] step 1.25 / upper [4.5..50.75, 1e6])"),
 )
@@ -520,6 +524,23 @@ def convert_state_dict(
     emit("diffuser/evoformer/prev_single_embedding_layer_norm/offset", t.take("layernorm_s.bias"))
     emit("diffuser/evoformer/prev_single_embedding/weights", t.take_t("linear_no_bias_s.weight"))
 
+    # 2b. RnaTemplateEmbedder (121 active 3D-template tensors -> diffuser/evoformer/rna_template_embedding/...;
+    #     9 unused input_s_ln / 1D / 2D / disabled-contact tensors explicitly skip-listed in SKIP_RULES).
+    # Axis convention (rna_template.py:313):
+    #   z_init = linear_no_bias_s1(s_inputs)[..., None, :, :] + linear_no_bias_s2(s_inputs)[..., None, :]
+    # s1 varies along col j -> linear_s_col; s2 varies along row i -> linear_s_row.
+    rt = "template_embedder"
+    rt_hk = "diffuser/evoformer/rna_template_embedding"
+    emit(f"{rt_hk}/linear_s_col/weights", t.take_t(f"{rt}.linear_no_bias_s1.weight")[S_INPUTS_PERM_447])
+    emit(f"{rt_hk}/linear_s_row/weights", t.take_t(f"{rt}.linear_no_bias_s2.weight")[S_INPUTS_PERM_447])
+    emit(f"{rt_hk}/linear_d/weights", t.take_t(f"{rt}.linear_no_bias_d.weight"))
+    emit(f"{rt_hk}/linear_d_raw/weights", t.take_t(f"{rt}.linear_no_bias_d_wo_onehot.weight"))
+    rt_blocks = [_convert_pairformer_block(t, f"{rt}.pairformer_stack.blocks.{i}") for i in range(2)]
+    records.extend(_stack_blocks(rt_blocks, f"{rt_hk}/__layer_stack_no_per_layer/rna_template_pairformer"))
+    emit(f"{rt_hk}/output_layer_norm/scale", t.take(f"{rt}.layernorm_z.weight"))
+    emit(f"{rt_hk}/output_layer_norm/offset", t.take(f"{rt}.layernorm_z.bias"))
+    emit(f"{rt_hk}/output_linear/weights", t.take_t(f"{rt}.final_linear_no_bias.weight"))
+
     # 3. MSAModule (4 blocks)
     emit("diffuser/evoformer/msa_activations/weights",
          t.take_t("msa_module.linear_no_bias_m.weight")[MSA_PERM_34])
@@ -533,6 +554,29 @@ def convert_state_dict(
             pad_missing_last_prefixes=("msa_attention1/", "msa_transition/"),
         )
     )
+
+    # 3b. ContactMapModule (242 tensors -> diffuser/evoformer/contact_map_module/...)
+    # Axis convention (conditioning.py:100-101):
+    #   z_in = lin_z_in(ln_z_in(z)) + lin_s1(s_inputs)[:, None] + lin_s2(s_inputs)[None] + lin_contact(feats)
+    # lin_s1 varies along row i; lin_s2 varies along col j.
+    cm = "contact_map_module"
+    cm_hk = "diffuser/evoformer/contact_map_module"
+    emit(f"{cm_hk}/lin_contact/weights", t.take_t(f"{cm}.lin_contact.weight"))
+    emit(f"{cm_hk}/ln_z_in/scale", t.take(f"{cm}.ln_z_in.weight"))
+    emit(f"{cm_hk}/ln_z_in/offset", t.take(f"{cm}.ln_z_in.bias"))
+    emit(f"{cm_hk}/lin_z_in/weights", t.take_t(f"{cm}.lin_z_in.weight"))
+    emit(f"{cm_hk}/lin_s1/weights", t.take_t(f"{cm}.lin_s1.weight")[S_INPUTS_PERM_447])
+    emit(f"{cm_hk}/lin_s2/weights", t.take_t(f"{cm}.lin_s2.weight")[S_INPUTS_PERM_447])
+    emit(f"{cm_hk}/ln_s/scale", t.take(f"{cm}.ln_s.weight"))
+    emit(f"{cm_hk}/ln_s/offset", t.take(f"{cm}.ln_s.bias"))
+    cm_blocks = [_convert_pairformer_block(t, f"{cm}.pairformer_stack.blocks.{i}") for i in range(4)]
+    records.extend(_stack_blocks(cm_blocks, f"{cm_hk}/__layer_stack_no_per_layer/contact_pairformer"))
+    emit(f"{cm_hk}/ln_z_out/scale", t.take(f"{cm}.ln_z_out.weight"))
+    emit(f"{cm_hk}/ln_z_out/offset", t.take(f"{cm}.ln_z_out.bias"))
+    emit(f"{cm_hk}/final_z/weights", t.take_t(f"{cm}.final_z.weight"))
+    emit(f"{cm_hk}/ln_s_out/scale", t.take(f"{cm}.ln_s_out.weight"))
+    emit(f"{cm_hk}/ln_s_out/offset", t.take(f"{cm}.ln_s_out.bias"))
+    emit(f"{cm_hk}/final_s/weights", t.take_t(f"{cm}.final_s.weight"))
 
     # 4. PairformerStack (48 blocks)
     pf_blocks = [_convert_pairformer_block(t, f"pairformer_stack.blocks.{i}") for i in range(48)]
@@ -728,6 +772,27 @@ def write_blob(out_path: Path, records: list[tuple[str, str, np.ndarray]], ident
                 fh.write(encode_record(scope, name, arr))
 
 
+def load_checkpoint(ckpt_path: str, *, unsafe_load: bool = False, loader: Any = None) -> Any:
+    """Load a PyTorch checkpoint safely (`weights_only=True`); refuse pickle fallback unless `unsafe_load=True`."""
+    if loader is None:
+        import torch
+        loader = torch.load
+    try:
+        return loader(ckpt_path, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        if not unsafe_load:
+            raise RuntimeError(
+                f"Safe torch.load(..., weights_only=True) failed for {ckpt_path}: {exc}. "
+                "Pass --unsafe-load only if you trust this checkpoint's pickle payload."
+            ) from exc
+        print(
+            f"WARNING: torch.load(..., weights_only=True) failed ({exc}); "
+            "retrying with weights_only=False because --unsafe-load was set.",
+            file=sys.stderr,
+        )
+        return loader(ckpt_path, map_location="cpu", weights_only=False)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--checkpoint", required=True, help="Path to nucleo_post_casp.pt")
@@ -738,20 +803,15 @@ def main() -> int:
         action="store_true",
         help="Allow conversion when checkpoint lacks nucleo_config metadata (only if verified nucleo_post_casp)",
     )
+    parser.add_argument(
+        "--unsafe-load",
+        action="store_true",
+        help="Allow fallback to torch.load(..., weights_only=False) if safe loading fails (trusted checkpoints only)",
+    )
     args = parser.parse_args()
 
-    import torch
-
     ckpt_path = os.path.expanduser(args.checkpoint)
-    try:
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-    except Exception as exc:
-        print(
-            f"WARNING: torch.load(..., weights_only=True) failed ({exc}); "
-            "retrying with weights_only=False (only load trusted checkpoints).",
-            file=sys.stderr,
-        )
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = load_checkpoint(ckpt_path, unsafe_load=args.unsafe_load)
     state_dict = ckpt.get("model", ckpt)
     nucleo_config = ckpt.get("nucleo_config")
 

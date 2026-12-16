@@ -33,6 +33,12 @@ const TEMPLATE_STACK =
 // .../single_template_embedding/query_embedding".
 const TEMPLATE_FUSED_STACK =
   `${TEMPLATE}/__layer_stack_no_per_layer/tmpl_pairformer`;
+const RNA_TEMPLATE = `${EVO}/rna_template_embedding`;
+const RNA_TEMPLATE_STACK =
+  `${RNA_TEMPLATE}/__layer_stack_no_per_layer/rna_template_pairformer`;
+const CONTACT_MAP = `${EVO}/contact_map_module`;
+const CONTACT_MAP_STACK =
+  `${CONTACT_MAP}/__layer_stack_no_per_layer/contact_pairformer`;
 
 /**
  * Quantise-dequantise a tensor in place, so the model runs at a storage
@@ -546,14 +552,38 @@ export async function templateWeights(store, dialect = undefined, options = {}) 
   // tests that had no business carrying one.
   const hasFused = store.manifest?.tensors?.[`${TEMPLATE}/a_proj/weights`] !== undefined;
   const hasUnfused = store.manifest?.tensors?.[`${TEMPLATE_SINGLE}/query_embedding_norm/scale`] !== undefined;
+  const hasRnaTemplate = store.manifest?.tensors?.[`${RNA_TEMPLATE}/linear_d/weights`] !== undefined;
+  if (hasRnaTemplate) {
+    if (dialect !== undefined && dialect?.rnaTemplateEmbedder !== true) {
+      throw new Error("this bundle carries an RNA template embedder and its dialect does not declare rnaTemplateEmbedder");
+    }
+    const [blockCount] = dims(store, `${RNA_TEMPLATE_STACK}/pair_attention1/act_norm/scale`);
+    const blocks = [];
+    for (let index = 0; index < blockCount; index += 1) {
+      blocks.push(await bound(pairTrack(store, RNA_TEMPLATE_STACK, index)));
+    }
+    const [targetFeatWidth, channels] = dims(store, `${RNA_TEMPLATE}/linear_s_row/weights`);
+    const [distanceBins] = dims(store, `${RNA_TEMPLATE}/linear_d/weights`);
+    return {
+      rnaTemplate: true, fused: false,
+      queryChannels: channels, channels, targetFeatWidth, distanceBins, blocks,
+      sRow: await T(`${RNA_TEMPLATE}/linear_s_row/weights`),
+      sCol: await T(`${RNA_TEMPLATE}/linear_s_col/weights`),
+      linearD: await T(`${RNA_TEMPLATE}/linear_d/weights`),
+      linearDRaw: await T(`${RNA_TEMPLATE}/linear_d_raw/weights`),
+      outputLayerNormScale: await T(`${RNA_TEMPLATE}/output_layer_norm/scale`),
+      outputLayerNormOffset: await T(`${RNA_TEMPLATE}/output_layer_norm/offset`),
+      outputLinear: await T(`${RNA_TEMPLATE}/output_linear/weights`),
+    };
+  }
   if (!hasFused && !hasUnfused) {
-    if (dialect?.noTemplateEmbedder === false) {
+    if (dialect !== undefined && dialect.rnaTemplateEmbedder !== true) {
       throw new Error("this bundle carries no template embedder and its dialect expects one");
     }
     return null;
   }
-  if (dialect?.noTemplateEmbedder === true) {
-    throw new Error("this bundle carries a template embedder and its dialect says noTemplateEmbedder");
+  if (dialect?.rnaTemplateEmbedder === true) {
+    throw new Error("this bundle carries an AF3/fused template embedder and its dialect does not match");
   }
   const fused = dialect?.fusedTemplateEmbedder ?? hasFused;
   if (dialect?.fusedTemplateEmbedder !== undefined && hasFused !== fused) {
@@ -1063,6 +1093,48 @@ export async function structuralRefinerWeights(store, blocks = 4) {
   return out;
 }
 
+/**
+ * Nucleo's dedicated ContactMapModule (Supplementary Algorithm 4): 5-feature contact projection,
+ * sequence outer-sum projections, 4-block PairformerStack, and zero-initialised pair/single output projections.
+ * Returns null when the bundle lacks the module (backward-compatible with core-only nucleo1 bundles).
+ */
+export async function contactMapWeights(store, dialect = undefined, options = {}) {
+  const shapesOnly = options.shapesOnly === true;
+  const hasContact = store.manifest?.tensors?.[`${CONTACT_MAP}/lin_contact/weights`] !== undefined;
+  if (!hasContact) return null;
+  if (dialect !== undefined && dialect?.contactMapModule !== true) {
+    throw new Error("this bundle carries contact_map_module and its dialect does not declare contactMapModule");
+  }
+  const T = shapesOnly
+    ? async (name) => new Float32Array(dims(store, name).reduce((a, b) => a * b, 1))
+    : (name) => store.tensor(name);
+  const [contactFeatures, pairChannels] = dims(store, `${CONTACT_MAP}/lin_contact/weights`);
+  const [targetFeatWidth] = dims(store, `${CONTACT_MAP}/lin_s1/weights`);
+  const [singleChannels] = dims(store, `${CONTACT_MAP}/ln_s/scale`);
+  const [blockCount] = dims(store, `${CONTACT_MAP_STACK}/single_attention_q_projection/bias`);
+  const blocks = [];
+  for (let index = 0; index < blockCount; index += 1) {
+    blocks.push(await pairformerBlockWeights(store, index, CONTACT_MAP_STACK, { shapesOnly }));
+  }
+  return {
+    contactFeatures, pairChannels, singleChannels, targetFeatWidth, blocks,
+    linContact: await T(`${CONTACT_MAP}/lin_contact/weights`),
+    lnZInScale: await T(`${CONTACT_MAP}/ln_z_in/scale`),
+    lnZInOffset: await T(`${CONTACT_MAP}/ln_z_in/offset`),
+    linZIn: await T(`${CONTACT_MAP}/lin_z_in/weights`),
+    linS1: await T(`${CONTACT_MAP}/lin_s1/weights`),
+    linS2: await T(`${CONTACT_MAP}/lin_s2/weights`),
+    lnSScale: await T(`${CONTACT_MAP}/ln_s/scale`),
+    lnSOffset: await T(`${CONTACT_MAP}/ln_s/offset`),
+    lnZOutScale: await T(`${CONTACT_MAP}/ln_z_out/scale`),
+    lnZOutOffset: await T(`${CONTACT_MAP}/ln_z_out/offset`),
+    finalZ: await T(`${CONTACT_MAP}/final_z/weights`),
+    lnSOutScale: await T(`${CONTACT_MAP}/ln_s_out/scale`),
+    lnSOutOffset: await T(`${CONTACT_MAP}/ln_s_out/offset`),
+    finalS: await T(`${CONTACT_MAP}/final_s/weights`),
+  };
+}
+
 /** Everything the trunk needs. `pairformerBlocks` is capped for quick checks. */
 /**
  * How many blocks this bundle's trunk stacks actually carry.
@@ -1145,6 +1217,7 @@ export async function trunkWeights(store, pairformerBlocks, msaBlocks, options =
     dialect,
     embedder: { ...await embedderWeights(store), dialect },
     template: await templateWeights(store, dialect),
+    contactMap: await contactMapWeights(store, dialect),
     msaBlocks: msa,
     pairformerBlocks: pairformer,
     pairMixerBlocks: pairMixer,

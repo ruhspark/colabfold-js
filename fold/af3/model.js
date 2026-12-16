@@ -35,6 +35,10 @@ import { AF3_FAMILIES, bundleBaseUrl, loadManifest }
 import { throwIfAborted } from "../../webgpu/runtime/abort.js";
 import { buildTemplate } from "../input/template-source.js";
 import { mergeTemplateSlots, shareAtomisedTemplate } from "../../shared/af3/featurise/template-input.js";
+import {
+  MAX_RNA_TEMPLATE_SLOTS, normalizeRnaTemplateSlots, rnaTemplateSlotFromStructure,
+} from "../../shared/af3/featurise/rna-template.js";
+import { hasContactMap, normalizeSecondaryStructure } from "../../shared/af3/featurise/constraints.js";
 import { yieldToBrowser } from "../../webgpu/runtime/yield.js";
 import { af3Plan, af3TrunkStageSpans, RuntimeEstimator }
   from "../../webgpu/runtime/cost-model.js";
@@ -426,7 +430,8 @@ export async function foldAf3(options) {
   // A caller that has already built slots may still pass them - the checkers
   // do - but the page passes `templates`, which is text plus a chain.
   const templateSources = options.templates ?? [];
-  if (dialect?.noTemplateEmbedder === true && (templateSources.length > 0 || (options.templateSlots?.length ?? 0) > 0)) {
+  if ((options.weights?.trunk?.template === null || options.weights?.trunk?.template === undefined)
+      && (templateSources.length > 0 || (options.templateSlots?.length ?? 0) > 0)) {
     throw new Error("this model bundle has no template embedder and cannot accept templates");
   }
   const templateCoverage = [];
@@ -518,9 +523,14 @@ export async function foldAf3(options) {
     // different answer, and this literal is exactly the kind that loses a key.
     ...(options.bonds === undefined || options.bonds.length === 0
       ? {} : { bonds: options.bonds }),
-    // ...and its pocket and contact constraints (expandEntities' `constraints`), read by boltz2 and chai-1 alone
+    // ...and its pocket, contact, and secondary-structure constraints (read by boltz2, chai-1, and nucleo1)
     ...(options.constraints === undefined || options.constraints.length === 0
       ? {} : { constraints: options.constraints, modelName: options.weights.trunk.dialect.name ?? "this model" }),
+    ...(normalizeSecondaryStructure(options.secondaryStructure) === undefined
+      ? {} : {
+        secondaryStructure: normalizeSecondaryStructure(options.secondaryStructure),
+        modelName: options.weights.trunk.dialect.name ?? "this model",
+      }),
     // 🔴 THE BOND MATRIX IS PART OF THE MODEL, NOT OF THE MOLECULE. AF3 sets
     // contact[i][j] from the CCD's bond table alone; the OpenFold3 lineage was
     // trained with both directions set, and a ring ligand folded through the
@@ -653,9 +663,48 @@ export async function foldAf3(options) {
     const chain = batch.chainOfResidue?.[residue] ?? 0;
     (residuesOfChain[chain] ??= []).push(residue);
   }
-  const templateSlots = options.templateSlots ?? (templateSources.length === 0
-    ? undefined
-    : packTemplateSlots(templateSources.map((template) => buildTemplate({
+  if (hasContactMap(batch) && (options.weights?.trunk?.contactMap === null || options.weights?.trunk?.contactMap === undefined)) {
+    throw new Error("this model bundle has no contact_map_module and cannot accept secondary structure or contact constraints");
+  }
+  // Nucleo template slots: one slot per source file (one coordinate frame per slot, matching upstream
+  // `nucleo/data/conditioning/slots.py`: separate files stay in separate slots so unrelated frames never create
+  // spurious inter-chain distances; capped at `MAX_RNA_TEMPLATE_SLOTS = 4`).
+  let templateSlots;
+  if (options.templateSlots !== undefined) {
+    templateSlots = dialect?.rnaTemplateEmbedder === true
+      ? normalizeRnaTemplateSlots(options.templateSlots, batch.tokens)
+      : options.templateSlots;
+  } else if (templateSources.length === 0) {
+    templateSlots = undefined;
+  } else if (dialect?.rnaTemplateEmbedder === true) {
+    if (templateSources.length > MAX_RNA_TEMPLATE_SLOTS) {
+      throw new Error(`Nucleo supports at most ${MAX_RNA_TEMPLATE_SLOTS} RNA template slots (got ${templateSources.length})`);
+    }
+    templateSlots = normalizeRnaTemplateSlots(templateSources.map((template) => {
+      const slot = rnaTemplateSlotFromStructure(template.text, batch, {
+        chain: template.chainId,
+        queryChain: template.chain,
+        chainMap: template.chainMap,
+        residueOffset: template.residueOffset,
+        residueMap: template.residueMap,
+        ranges: template.ranges,
+      });
+      const targetLen = template.chain !== undefined
+        ? (residuesOfChain[template.chain]?.length ?? batch.tokens)
+        : batch.tokens;
+      templateCoverage.push({
+        residues: slot.covered,
+        of: targetLen,
+        atoms: slot.covered,
+        dropped: 0,
+        aligned: false,
+        chain: template.chainId ?? (template.chain !== undefined && template.chain < 26
+          ? String.fromCharCode(65 + template.chain) : "all"),
+      });
+      return slot;
+    }), batch.tokens);
+  } else {
+    templateSlots = packTemplateSlots(templateSources.map((template) => buildTemplate({
       text: template.text,
       chain: template.chainId,
       query: sequence.split(":")[template.chain] ?? "",
@@ -678,7 +727,8 @@ export async function foldAf3(options) {
       }
       templateCoverage.push(built.coverage);
       return { chain: templateSources[at].chain, slot: built.slot };
-    }).filter((one) => one !== null)));
+    }).filter((one) => one !== null));
+  }
 
   // 🔴 THE BATCH, BEFORE THE FOLD RATHER THAN AFTER IT. It is returned below
   // too, and that is too late for anything the TRUNK produces: the contact map

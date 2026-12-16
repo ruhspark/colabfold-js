@@ -31,6 +31,7 @@ import { embed } from "./embedder.js";
 import { linear } from "../../kernels/linear.js";
 import { msaBlock } from "./msa-block.js";
 import { pairformerBlock } from "./pairformer-block.js";
+import { contactMapSteps } from "./contact-map.js";
 import { drain } from "../../runtime/steps.js";
 
 /** @typedef {import("../../runtime/storage.js").Tensor} Tensor */
@@ -240,6 +241,25 @@ export function* runTrunkSteps(execution, call) {
 
   let single = embedded.single;
   let ownSingle = true;
+  if (call.contactMap !== undefined && call.cmPair !== undefined) {
+    const cmRes = yield* contactMapSteps(execution, {
+      pair, single, targetFeat: call.targetFeat, cmPair: call.cmPair,
+      pairMask, seqMask, tokens, weights: call.contactMap,
+      swapTransposedBias, divideByLength, epsilon,
+    });
+    const nextPair = add(execution, pair, cmRes.dz);
+    execution.release(cmRes.dz);
+    if (ownPair) execution.release(pair);
+    pair = nextPair;
+    ownPair = true;
+    const nextSingle = add(execution, single, cmRes.ds);
+    execution.release(cmRes.ds);
+    if (ownSingle) execution.release(single);
+    single = nextSingle;
+    ownSingle = true;
+    seam("tap.z_after_contact", pair);
+    seam("tap.s_after_contact", single);
+  }
   // 🔴 Mol-1: its PairMixer blocks at the pair's width, then the pairformer on a NARROWER pair of its own between two
   // bias-free adapters, the full pair rewritten from it after (shared/af3/dialect.js MOL1; webgpu/'s trunk the same)
   const mixer = call.pairMixerBlocks ?? [];

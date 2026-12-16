@@ -315,14 +315,16 @@ export const MODEL_BUNDLES = {
     load: () => import("./mol1.js"),
   },
   // Nucleo (`nucleo_post_casp` v1.0.3, Stanford/HHMI/NVIDIA, Apache 2.0): Protenix v1.0.0 backbone
-  // (c_s=384, c_z=128, c_m=64) fine-tuned for RNA & nucleic-acid 3D co-folding.
+  // (c_s=384, c_z=128, c_m=64) fine-tuned for RNA & nucleic-acid 3D co-folding, with ContactMapModule
+  // and RnaTemplateEmbedder conditioning.
   //
-  // 361 tensors at int5 group 32 in 8 shards, 264.4 MiB (max shard 40.5 MiB). Template-free core bundle
-  // (RnaTemplateEmbedder has empty_returns_zero=True -> exact no-op when unconditioned).
+  // 484 tensors at int5 group 32 in 16 shards, 278.0 MiB (max shard 40.5 MiB). Directory & release
+  // bumped from `nucleo1-int5` (core-only) to `nucleo1-cond-int5` so existing core-only directories
+  // cannot be read at the new shard offsets.
   nucleo1: {
     model: "nucleo1",
-    directory: "./model-nucleo1-int5/",
-    release: "nucleo1-int5",
+    directory: "./model-nucleo1-cond-int5/",
+    release: "nucleo1-cond-int5",
     variable: "LOCALFOLD_INCLUDE_NUCLEO1_MODEL",
     load: () => import("./nucleo1.js"),
   },

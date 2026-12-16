@@ -221,7 +221,7 @@ export function embed(input, weights) {
     ? input.templateEmbedding(pair)
     : input.templateEmbedding;
   if (template === undefined) {
-    if (weights.dialect?.noTemplateEmbedder !== true) {
+    if (weights.dialect?.rnaTemplateEmbedder !== true) {
       throw new Error("templateEmbedding is required: AF3's template embedder"
         + " contributes even with no templates, so omitting it is not the same as"
         + " passing zeros");

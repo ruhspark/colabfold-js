@@ -193,6 +193,8 @@ MODEL_FLOAT32 = {
     "mol1": re.compile(r"/single_transition/transition2/weights$"),
     # (and its DN rows - Boltz's DNA unknown, three vectors - which the published bundle has always carried as float32)
     "boltz2": re.compile(r"/contact_(encoder|fourier)/weights$|/contact_encoding_(unspecified|unselected)$|/boltz2_dn_"),
+    # Nucleo's tiny conditioning input projections (5x128 contact, 39x128 & 1x128 RNA C1' distance; 23 KiB total).
+    "nucleo1": re.compile(r"/contact_map_module/lin_contact/weights$|/rna_template_embedding/linear_d(_raw)?/weights$"),
 }
 
 # 🔴 SIZED IN FLOAT32 BYTES, FOR AN INT8 RESULT, exactly as the multimer export
