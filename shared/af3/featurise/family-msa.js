@@ -520,13 +520,33 @@ function pxFeaturize(m, kind) {
   return { rows, cols, msa, del };
 }
 
+/** nucleo/data/msa/msa_featurizer.py paired_msa_misfit: true when a protein paired a3m fits `query`. */
+function pxPairedFits(query, a3m) {
+  const { seqs } = pxParse(a3m);
+  if (seqs.length === 0) return false;
+  if (seqs[0].replace(/[a-z]/g, "") !== query) return false;
+  for (const s of seqs) {
+    let cols = 0;
+    for (const c of s) if (pxCode(c, "protein") >= 0) cols += 1;
+    if (cols !== query.length) return false;
+  }
+  return true;
+}
+
 /**
- * Replaces the batch's MSA with Protenix's; `chains` one per fold chain: {sequence, kind, paired, unpaired}. False, the
- * batch untouched, when no protein chain has an alignment.
+ * Replaces the batch's MSA with Protenix's (or Nucleo's, when `nucleo` is true); `chains` one per fold chain:
+ * {sequence, kind, paired, unpaired}.
+ *
+ * Protenix (`nucleo === false`): triggers when a protein chain has an alignment and always prepends paired rows into
+ * unpaired (`msa_pair_as_unpair`).
+ * Nucleo (`nucleo === true`): triggers when any protein OR RNA chain has an alignment, never applies
+ * `msa_pair_as_unpair` on heteromers, and merges paired rows AFTER unpaired rows (`merge_single_protein_paired_msa`)
+ * only when no protein pairing applies and the paired block passes `pxPairedFits` (msa_featurizer.py:341-363).
  */
-export function applyProtenixMsa(b, chains) {
+export function applyProtenixMsa(b, chains, { nucleo = false } = {}) {
   const T = b.tokens, C = chains.length, RESTYPES = b.profile.length / T;
-  if (!chains.some((c) => c.kind === "protein" && (pxParse(c.unpaired).seqs.length > 1 || pxParse(c.paired).seqs.length > 1))) return false;
+  const triggerKind = (c) => (nucleo ? (c.kind === "protein" || c.kind === "rna") : c.kind === "protein");
+  if (!chains.some((c) => triggerKind(c) && (pxParse(c.unpaired).seqs.length > 1 || pxParse(c.paired).seqs.length > 1))) return false;
   const needPairing = new Set(chains.filter((c) => c.kind === "protein").map((c) => c.sequence)).size > 1;
   const MAX = 16384, MAXP = MAX / 2;
   const up = [], pp = [], prof = [], delMean = [];
@@ -535,13 +555,19 @@ export function applyProtenixMsa(b, chains) {
     const skip = !polymer || ch.sequence.length <= 4;
     let u = ch.unpaired ?? "";
     const p = ch.paired ?? "";
-    if (ch.kind === "protein" && p !== "") {                          // msa_pair_as_unpair
+    if (!nucleo && ch.kind === "protein" && p !== "") {               // Protenix: msa_pair_as_unpair (paired first)
       const joined = pxDedup(pxParse(p + (p.endsWith("\n") ? "" : "\n") + u));
+      u = joined.seqs.map((s, i) => `>${joined.descs[i]}\n${s}\n`).join("");
+    } else if (nucleo && !needPairing && !skip && ch.kind === "protein" && p !== "" && pxPairedFits(ch.sequence, p)) {
+      // Nucleo: merge_single_protein_paired_msa (unpaired first, then paired, deduped)
+      const prefix = u === "" ? "" : (u.endsWith("\n") ? u : `${u}\n`);
+      const joined = pxDedup(pxParse(prefix + p));
       u = joined.seqs.map((s, i) => `>${joined.descs[i]}\n${s}\n`).join("");
     }
     const withQuery = (m) => (m.seqs.length > 0 ? m : { seqs: [ch.sequence], descs: ["Original query"] });
     const kind = polymer ? ch.kind : "protein";
     const um = withQuery(pxDedup(pxParse(!skip && (ch.kind === "protein" || ch.kind === "rna") ? u : "")));
+    // Paired a3m rows are taken as given (no per-chain dedup) to preserve cross-chain organism row alignment.
     const pm = withQuery(pxParse(!skip && needPairing && ch.kind === "protein" ? p : ""));
     const uf = pxFeaturize(um, kind), pf = pxFeaturize(pm, kind);
     up.push(uf); pp.push(pf);
@@ -645,4 +671,9 @@ export function applyProtenixMsa(b, chains) {
     b.deletionMean[t] = delMean[c][k];
   }
   return true;
+}
+
+/** Nucleo's MSA featuriser: RNA-only trigger + unpaired-first single-protein paired merge. */
+export function applyNucleoMsa(b, chains) {
+  return applyProtenixMsa(b, chains, { nucleo: true });
 }

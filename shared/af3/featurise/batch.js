@@ -8,7 +8,7 @@
 import { af3MsaFromA3m } from "./msa-features.js";
 import { featuriseProtein } from "./featurise.js";
 import { applyChaiMsa, chaiTables } from "./chai-msa.js";
-import { applyBoltzMsa, applyProtenixMsa, applyRf3Msa, boltzChainMsa, perChainTexts } from "./family-msa.js";
+import { applyBoltzMsa, applyProtenixMsa, applyNucleoMsa, applyRf3Msa, boltzChainMsa, perChainTexts } from "./family-msa.js";
 import { applyConstraints } from "./constraints.js";
 
 /**
@@ -244,6 +244,11 @@ export function af3BatchFromA3m(sequence, alignment, options = {}) {
     else if (familyMsa === "protenix") {
       applyProtenixMsa(batch, sequences.map((one, c) => ({ sequence: one, kind: kinds[c], paired: texts.paired[c],
                                                             unpaired: texts.unpaired[c] })));
+    }
+    // (Nucleo: RNA-only trigger + unpaired-first single-protein paired merge; leaves Protenix-2/Mol-1 untouched)
+    else if (familyMsa === "nucleo") {
+      applyNucleoMsa(batch, sequences.map((one, c) => ({ sequence: one, kind: kinds[c], paired: texts.paired[c],
+                                                          unpaired: texts.unpaired[c] })));
     }
     else {
       const if2 = familyMsa === "intellifold2";
